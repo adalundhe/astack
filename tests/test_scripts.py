@@ -496,7 +496,7 @@ class ToolsTest(Scratch):
         self.assertEqual(first.returncode, 0, first.stderr)
         for name in (
             "astack-tools", "astack-dispatch", "astack-status", "astack-decisions",
-            "astack-verify-merge", "astack-check-gates", "astack-review-ledger",
+            "astack-verify-merge", "astack-check-gates", "astack-review-ledger", "astack-clamber-ledger",
             "astack-statechart", "astack-stamp",
             "astack-watch-pr", "astack-watch-github", "astack-watch-gitlab", "astack-watch-bitbucket",
             "astack-watch-tickets",
@@ -2144,6 +2144,113 @@ class GoModeHookTest(Scratch):
         )
         self.assertEqual(ok_norm.returncode, 0)
         self.assertEqual(ok_norm.stdout.strip(), "")
+
+        # 5) Antigravity PreToolUse requires explicit {"decision": "allow"} on BOTH fast-path and Python allow paths,
+        #    while PostToolUse keeps empty {}!
+        for agy_payload, agy_env in (
+            ({"conversationId": "c1", "toolCall": {"name": "read_file", "args": {"Path": "/tmp/repo/README.md"}}}, sb_env),
+            ({"conversationId": "c1", "toolCall": {"name": "read_file", "args": {"Path": f"{sandbox_astack}/amphora/a.md"}}}, sb_env),
+            ({"conversationId": "c1", "toolCall": {"name": "read_file", "args": {"Path": f"{real_host_home}/.astack/amphora/a.md"}}}, normal_env),
+        ):
+            agy_ok = subprocess.run(
+                [str(BIN / "astack-go-hook"), "--harness", "antigravity", "--event", "PreToolUse"],
+                input=json.dumps(agy_payload),
+                capture_output=True, text=True, env=agy_env,
+            )
+            self.assertEqual(agy_ok.returncode, 0, agy_ok.stderr)
+            self.assertEqual(json.loads(agy_ok.stdout), {"decision": "allow"})
+        agy_post = subprocess.run(
+            [str(BIN / "astack-go-hook"), "--harness", "antigravity", "--event", "PostToolUse"],
+            input=json.dumps({"conversationId": "c1", "toolCall": {"name": "read_file", "args": {"Path": "/tmp/x"}}}),
+            capture_output=True, text=True, env=normal_env,
+        )
+        self.assertEqual(agy_post.returncode, 0, agy_post.stderr)
+        self.assertEqual(json.loads(agy_post.stdout), {})
+
+        # 6) Equals-separated --harness=VALUE and --event=VALUE work identically on fast-path and Python path
+        agy_eq_fast = subprocess.run(
+            [str(BIN / "astack-go-hook"), "--harness=antigravity", "--event=PreToolUse"],
+            input=json.dumps({"conversationId": "c1", "toolCall": {"name": "read_file", "args": {"Path": "/tmp/repo/README.md"}}}),
+            capture_output=True, text=True, env=sb_env,
+        )
+        self.assertEqual(agy_eq_fast.returncode, 0, agy_eq_fast.stderr)
+        self.assertEqual(json.loads(agy_eq_fast.stdout), {"decision": "allow"})
+
+        agy_eq_py = subprocess.run(
+            [str(BIN / "astack-go-hook"), "--harness=antigravity", "--event=PreToolUse"],
+            input=json.dumps({"conversationId": "c1", "toolCall": {"name": "read_file", "args": {"Path": f"{sandbox_astack}/amphora/a.md"}}}),
+            capture_output=True, text=True, env=sb_env,
+        )
+        self.assertEqual(agy_eq_py.returncode, 0, agy_eq_py.stderr)
+        self.assertEqual(json.loads(agy_eq_py.stdout), {"decision": "allow"})
+
+    def test_reviews_checkpoint_allocates_disambiguates_and_codex_install_respects_all_pools(self):
+        sandbox_astack = self.dir / "astack-home"
+        env = {**os.environ, "ASTACK_HOME": str(sandbox_astack)}
+
+        # Allocate two concurrent checkpoints in the same minute for the same vector -> distinct files under reviews/checkpoints/
+        r1 = subprocess.run(
+            [sys.executable, "-B", str(BIN / "astack-tools"), "reviews", "checkpoint", "demo-proj", "auth/flow", "--ensure"],
+            capture_output=True, text=True, env=env,
+        )
+        r2 = subprocess.run(
+            [sys.executable, "-B", str(BIN / "astack-tools"), "reviews", "checkpoint", "demo-proj", "auth/flow", "--ensure"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        p1, p2 = Path(r1.stdout.strip()), Path(r2.stdout.strip())
+        self.assertTrue(p1.is_file() and p2.is_file())
+        self.assertNotEqual(p1, p2)
+        self.assertEqual(p1.parent, sandbox_astack / "demo-proj" / "reviews" / "checkpoints")
+        self.assertRegex(p1.name, r"^auth-flow_\d{4}_\d{2}_\d{2}_\d{2}_\d{2}\.log$")
+        self.assertRegex(p2.name, r"^auth-flow_\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_2\.log$")
+
+        # `reviews list` must NOT misreport the `checkpoints` folder as a timestamped review bundle!
+        rl = subprocess.run(
+            [sys.executable, "-B", str(BIN / "astack-tools"), "reviews", "list", "--project", "demo-proj", "--json"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        self.assertEqual(json.loads(rl.stdout)["reviews"], [])
+
+        # `install-agents --harness codex` installs Codex entries for reviewer_pool, worker_pool, AND researcher_pool
+        settings = self.dir / "settings.json"
+        settings.write_text(json.dumps({
+            "roles": {"worker": {"provider": "openai", "model": "gpt-5.4", "effort": "medium"}},
+            "reviewer_pool": [{"provider": "openai", "model": "gpt-5.4", "effort": "high"}],
+            "worker_pool": [
+                {"provider": "openai", "model": "gpt-5.4", "effort": "high"},
+                {"provider": "openai", "model": "o4-mini", "effort": "medium"},
+            ],
+            "researcher_pool": [{"provider": "openai", "model": "gpt-5.4", "effort": "low"}],
+        }))
+        codex_dir = self.dir / "codex-agents"
+        inst = subprocess.run(
+            [sys.executable, "-B", str(BIN / "astack-tools"), "install-agents", "--harness", "codex", "--settings", str(settings), "--target", str(codex_dir)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+        names = {p.name for p in codex_dir.glob("*.toml")}
+        self.assertIn("astack-reviewer-openai-gpt-5-4-high.toml", names)
+        self.assertIn("astack-worker-openai-gpt-5-4-high.toml", names)
+        self.assertIn("astack-worker-openai-o4-mini-medium.toml", names)
+        self.assertIn("astack-researcher-openai-gpt-5-4-low.toml", names)
+
+        # Removing o4-mini from worker_pool in setup prunes its stale agent file on reinstall!
+        settings.write_text(json.dumps({
+            "reviewer_pool": [{"provider": "openai", "model": "gpt-5.4", "effort": "high"}],
+            "worker_pool": [{"provider": "openai", "model": "gpt-5.4", "effort": "high"}],
+            "researcher_pool": [],
+        }))
+        inst2 = subprocess.run(
+            [sys.executable, "-B", str(BIN / "astack-tools"), "install-agents", "--harness", "codex", "--settings", str(settings), "--target", str(codex_dir)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(inst2.returncode, 0, inst2.stderr)
+        names2 = {p.name for p in codex_dir.glob("*.toml")}
+        self.assertNotIn("astack-worker-openai-o4-mini-medium.toml", names2)
+        self.assertNotIn("astack-researcher-openai-gpt-5-4-low.toml", names2)
 
 
 if __name__ == "__main__":

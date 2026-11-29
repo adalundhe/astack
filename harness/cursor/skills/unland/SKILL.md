@@ -19,6 +19,7 @@ Inspect target-branch history (`git log --first-parent`, `git show --stat`, `git
 - **Rebase or fast-forward merge (multiple mainline commits):** prove the exact contiguous mainline range `<oldest>^..<newest>` from history. Revert in reverse order (`git revert --no-commit <oldest>^..<newest>`).
 - **Unknown or ambiguous range:** **stop immediately and escalate.** Never guess start/end SHAs or revert a partial slice.
 - **Cherry-picks or release branches:** trace every branch carrying the change (`blast-radius`). Plan one revert per branch.
+- **Downstream dependents** (**vorpal**, optional): run `impact --since <rev>~1` and `changes_with` before reverting. Fall back to `rg` and `git` when absent.
 
 ## 2. Verify how it deployed and what state moved
 
@@ -36,4 +37,4 @@ Inspect active contexts (`analyze-environment`, `TOOLS.md`), CI/CD pipelines, an
 
 **Done when:** landing and deploy methods were verified (or stopped on an unknown range), rollback ran in reverse order, live health and CD convergence pass (`prove-it`), and **lookback** recorded the lesson.
 
-Referenced skills: `lookback` (`../lookback/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `vorpal` (`../vorpal/SKILL.md`), `lookback` (`../lookback/SKILL.md`). Read any cited skill file before acting when its trigger applies.

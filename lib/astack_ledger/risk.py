@@ -13,6 +13,7 @@ Single source of truth for risk scoring and catch-table bounds:
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import statistics
@@ -33,6 +34,8 @@ _REVERT_SHA_RE = re.compile(r"This reverts commit ([0-9a-f]{4,64})", re.I)
 _BASELINE_FIX_RE = re.compile(r"\b(fix(?:e[sd]|ing)?|bug|hotfix|regression|revert(?:ed|s)?)\b", re.I)
 _HUNK_PRE_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+")
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$", re.I)
+_VORPAL_ROUTE_RELATIONS = frozenset({"requests", "notifies", "routes", "serves", "handles", "http", "endpoint"})
+_VORPAL_COCHANGE_RELATIONS = frozenset({"changes_with", "cochange", "co_change", "co-change"})
 
 # Derived strictly from IEEE-754 float64 limits (sys.float_info) and Brent (1973) / MacKay (1992):
 _EPS = sys.float_info.epsilon
@@ -665,44 +668,59 @@ def extract_git_baseline(
     }
 
 
-def _atom_commit_mass_and_gap(item: Any, by_id: dict[str, dict[str, Any]]) -> tuple[str, float, float] | None:
+def _atom_commit_key(atom_id: str) -> str:
+    return atom_id.split(":", 1)[0] if ":" in atom_id else atom_id
+
+
+def _atom_entry_fields(item: Any, by_id: dict[str, dict[str, Any]]) -> tuple[str, str, float, float] | None:
     if isinstance(item, str) and item in by_id:
         rec = by_id[item]
-        return rec["commit"], float(rec["mass"]), float(rec.get("gap_mass", 0.0))
+        return str(rec["atom_id"]), str(rec["commit"]), float(rec["mass"]), float(rec.get("gap_mass", 0.0))
     if isinstance(item, dict):
         cid = str(item.get("commit") or "HEAD")
+        aid = str(item.get("atom_id") or (f"{cid}:{item['file']}" if item.get("file") else cid))
         m = float(item["mass"]) if item.get("mass") is not None else atom_mass(float(item.get("q", 0.0)))
         gm = float(item.get("gap_mass", 0.0) or 0.0)
-        return (cid, m, gm) if (m > 0.0 or gm > 0.0) else None
+        return (aid, cid, m, gm) if (m > 0.0 or gm > 0.0) else None
     return None
 
 
-def _vector_commit_and_gap_masses(
+def _vector_atom_commit_and_gap_masses(
     vec: dict[str, Any],
     by_id: dict[str, dict[str, Any]],
     by_file: dict[str, list[dict[str, Any]]],
-) -> tuple[dict[str, float], float]:
+) -> tuple[dict[str, float], dict[str, float], float]:
     explicit_gap = float(vec["gap_mass"]) if (vec.get("gap_mass") is not None and float(vec["gap_mass"]) >= 0.0) else None
+    if isinstance(vec.get("atom_masses"), dict):
+        ams = {str(a): float(m) for a, m in vec["atom_masses"].items() if float(m) > 0.0}
+        cms: dict[str, float] = {}
+        for a, m in ams.items():
+            cid = _atom_commit_key(a)
+            cms[cid] = cms.get(cid, 0.0) + m
+        return ams, cms, (explicit_gap if explicit_gap is not None else 0.0)
     if isinstance(vec.get("commit_masses"), dict):
         cms = {str(c): float(m) for c, m in vec["commit_masses"].items() if float(m) > 0.0}
-        return cms, (explicit_gap if explicit_gap is not None else 0.0)
-    out: dict[str, float] = {}
-    g_sum = 0.0
+        return dict(cms), cms, (explicit_gap if explicit_gap is not None else 0.0)
+    ams, cms, g_sum = {}, {}, 0.0
     if isinstance(vec.get("atoms"), list):
-        triples = (_atom_commit_mass_and_gap(a, by_id) for a in vec["atoms"])
-        for cid, m, gm in (t for t in triples if t is not None):
-            out[cid] = out.get(cid, 0.0) + m
+        quads = (_atom_entry_fields(a, by_id) for a in vec["atoms"])
+        for aid, cid, m, gm in (q for q in quads if q is not None):
+            ams[aid] = ams.get(aid, 0.0) + m
+            cms[cid] = cms.get(cid, 0.0) + m
             g_sum += gm
-        return out, (explicit_gap if explicit_gap is not None else g_sum)
+        return ams, cms, (explicit_gap if explicit_gap is not None else g_sum)
     if isinstance(vec.get("files"), list):
         matched = (rec for f in vec["files"] for rec in by_file.get(str(f), ()))
         for rec in matched:
-            out[rec["commit"]] = out.get(rec["commit"], 0.0) + float(rec["mass"])
+            aid, cid = str(rec["atom_id"]), str(rec["commit"])
+            ams[aid] = ams.get(aid, 0.0) + float(rec["mass"])
+            cms[cid] = cms.get(cid, 0.0) + float(rec["mass"])
             g_sum += float(rec.get("gap_mass", 0.0))
-        return out, (explicit_gap if explicit_gap is not None else g_sum)
+        return ams, cms, (explicit_gap if explicit_gap is not None else g_sum)
     if vec.get("mass") is not None and float(vec["mass"]) > 0.0:
-        out[str(vec.get("commit") or vec.get("name") or "vector")] = float(vec["mass"])
-    return out, (explicit_gap if explicit_gap is not None else 0.0)
+        key = str(vec.get("commit") or vec.get("name") or "vector")
+        ams[key] = cms[key] = float(vec["mass"])
+    return ams, cms, (explicit_gap if explicit_gap is not None else 0.0)
 
 
 def _index_scored_atoms(
@@ -750,6 +768,7 @@ def score_vectors(
     prelim = [
         {
             "name": str(vec.get("name") or "vector"),
+            "atom_masses": ams,
             "commit_masses": cms,
             "mass": sum(cms.values()),
             "gap_mass": g_mass,
@@ -757,7 +776,7 @@ def score_vectors(
             "kind_scope_upper_bound": bool(vec.get("kind_scope_upper_bound", False)),
         }
         for vec in vectors
-        for cms, g_mass in (_vector_commit_and_gap_masses(vec, by_id, by_file),)
+        for ams, cms, g_mass in (_vector_atom_commit_and_gap_masses(vec, by_id, by_file),)
     ]
     merged_commits = group_commit_masses([p["commit_masses"] for p in prelim])
     total_mass = sum(merged_commits.values())
@@ -789,7 +808,8 @@ def score_vectors(
                 "gap_mass": round(p["gap_mass"], 6),
                 "gap_share": round(p["gap_mass"] / total_gap, 6) if total_gap > 0.0 else 0.0,
                 "phi": round(phi_val, 6),
-                "commit_masses": {c: round(m, 6) for c, m in sorted(p["commit_masses"].items())},
+                "atom_masses": {a: (round(m, 6) if round(m, 6) > 0.0 else m) for a, m in sorted(p["atom_masses"].items()) if m > 0.0},
+                "commit_masses": {c: (round(m, 6) if round(m, 6) > 0.0 else m) for c, m in sorted(p["commit_masses"].items()) if m > 0.0},
                 "target": target, "kind_scope_upper_bound": p["kind_scope_upper_bound"],
                 "finder_checks": fc_out,
             }
@@ -913,18 +933,40 @@ def catch_miss_at(catch_table: dict[str, Any], k: int) -> tuple[float | None, fl
     return catch_table["_point"][mx], catch_table["_alloc"][mx], catch_table["_lo"][mx], catch_table["_hi"][mx]
 
 
+def _scaled_commit_masses(
+    commit_masses: dict[str, float],
+    k: int | dict[str, int],
+    catch_table: dict[str, Any],
+) -> tuple[dict[str, float] | None, dict[str, float], dict[str, float]]:
+    pt_map: dict[str, float] = {}
+    lo_map: dict[str, float] = {}
+    hi_map: dict[str, float] = {}
+    has_pt = True
+    for aid, m in commit_masses.items():
+        kc = k.get(aid, 0) if isinstance(k, dict) else k
+        m_pt, _, m_lo, m_hi = catch_miss_at(catch_table, kc)
+        cid = _atom_commit_key(aid)
+        if m_pt is None:
+            has_pt = False
+        else:
+            pt_map[cid] = pt_map.get(cid, 0.0) + m * m_pt
+        lo_map[cid] = lo_map.get(cid, 0.0) + m * m_lo
+        hi_map[cid] = hi_map.get(cid, 0.0) + m * m_hi
+    return (pt_map if has_pt else None), lo_map, hi_map
+
+
 def residual_risk_with_bracket(
     commit_masses: dict[str, float],
     phi: float,
-    k: int,
+    k: int | dict[str, int],
     catch_table: dict[str, Any],
 ) -> dict[str, Any]:
-    """Per-vector residual risk (None off-anchor/prior) and sharp exchangeable bracket."""
-    m_pt, _, m_lo, m_hi = catch_miss_at(catch_table, k)
+    """Per-vector residual risk (None off-anchor/prior) and sharp exchangeable bracket, supporting per-atom k."""
     prov = str(catch_table["provenance"])
-    r_pt = None if m_pt is None else round_risk(compose_vector_risk({c: m * m_pt for c, m in commit_masses.items()}, phi))
-    r_lo = compose_vector_risk({c: m * m_lo for c, m in commit_masses.items()}, phi)
-    r_hi = compose_vector_risk({c: m * m_hi for c, m in commit_masses.items()}, phi)
+    pt_map, lo_map, hi_map = _scaled_commit_masses(commit_masses, k, catch_table)
+    r_pt = None if pt_map is None else round_risk(compose_vector_risk(pt_map, phi))
+    r_lo = compose_vector_risk(lo_map, phi)
+    r_hi = compose_vector_risk(hi_map, phi)
     return {
         "residual_risk": r_pt,
         "residual_risk_bracket": None if prov == "measured" else [round_risk(min(r_lo, r_hi)), round_risk(max(r_lo, r_hi))],
@@ -933,7 +975,7 @@ def residual_risk_with_bracket(
 
 
 def change_residual_risk_with_bracket(
-    vector_runs: list[tuple[dict[str, float], int]],
+    vector_runs: list[tuple[dict[str, float], int | dict[str, int]]],
     phi: float,
     catch_table: dict[str, Any],
 ) -> dict[str, Any]:
@@ -944,13 +986,13 @@ def change_residual_risk_with_bracket(
     hi_list: list[dict[str, float]] = []
     all_pts = True
     for cms, k in vector_runs:
-        m_pt, _, m_lo, m_hi = catch_miss_at(catch_table, k)
-        if m_pt is None:
+        pt_map, lo_map, hi_map = _scaled_commit_masses(cms, k, catch_table)
+        if pt_map is None:
             all_pts = False
         else:
-            pt_list.append({c: m * m_pt for c, m in cms.items()})
-        lo_list.append({c: m * m_lo for c, m in cms.items()})
-        hi_list.append({c: m * m_hi for c, m in cms.items()})
+            pt_list.append(pt_map)
+        lo_list.append(lo_map)
+        hi_list.append(hi_map)
     r_pt = round_risk(compose_change_risk(pt_list, phi)) if (all_pts and vector_runs) else None
     r_lo = compose_change_risk(lo_list, phi)
     r_hi = compose_change_risk(hi_list, phi)
@@ -959,3 +1001,225 @@ def change_residual_risk_with_bracket(
         "change_residual_risk_bracket": None if prov == "measured" else [round_risk(min(r_lo, r_hi)), round_risk(max(r_lo, r_hi))],
         "catch_table_provenance": prov,
     }
+
+
+def _safe_nonneg_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, (int, float)) and math.isfinite(float(val)):
+        return max(0, int(val))
+    return default
+
+
+def _count_field(val: Any) -> int:
+    if isinstance(val, list):
+        return len(val)
+    if isinstance(val, dict):
+        return _safe_nonneg_int(val.get("total"), len(val))
+    return _safe_nonneg_int(val, 0)
+
+
+def _parse_outside_by_dir(raw_val: Any) -> dict[str, int]:
+    if isinstance(raw_val, dict):
+        return {str(k): _safe_nonneg_int(v, 0) for k, v in sorted(raw_val.items()) if str(k).strip()}
+    if not isinstance(raw_val, list):
+        return {}
+    out: dict[str, int] = {}
+    for item in raw_val:
+        if isinstance(item, dict) and str(item.get("dir") or item.get("path") or "").strip():
+            key = str(item.get("dir") or item.get("path")).strip()
+            out[key] = out.get(key, 0) + _safe_nonneg_int(item.get("count"), 1)
+    return dict(sorted(out.items()))
+
+
+def _relative_to_root(path_obj: Path, root: Path) -> str | None:
+    try:
+        return path_obj.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        pass
+    try:
+        return path_obj.relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+
+def _is_abs_vorpal_path(text: str) -> bool:
+    if text.startswith("/") or text.startswith("\\\\") or Path(text).is_absolute():
+        return True
+    return len(text) >= 2 and text[1] == ":" and text[0].isalpha()
+
+
+def _apply_vorpal_base(raw_path: Any, base: str) -> str:
+    text = str(raw_path or "").strip()
+    if not text or not base or _is_abs_vorpal_path(text):
+        return text
+    clean_rel = text.replace("\\", "/")
+    while clean_rel.startswith("./"):
+        clean_rel = clean_rel[2:]
+    return base.replace("\\", "/").rstrip("/") + "/" + clean_rel.lstrip("/")
+
+
+def _normalize_vorpal_path(raw_path: Any, repo_root: Path | None, base: str = "") -> str:
+    text = _apply_vorpal_base(raw_path, base)
+    if not text:
+        return ""
+    if repo_root is not None and _is_abs_vorpal_path(text):
+        rel = _relative_to_root(Path(text), repo_root)
+        if rel is not None:
+            text = rel
+    norm = text.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _record_depth(rec: dict[str, Any]) -> int | None:
+    raw = rec.get("depth")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return max(0, int(raw)) if math.isfinite(float(raw)) else None
+
+
+def _is_route_record(rec: dict[str, Any]) -> bool:
+    rel = str(rec.get("relation") or "").strip().lower()
+    kind = str(rec.get("kind") or "").strip().lower()
+    return rel in _VORPAL_ROUTE_RELATIONS or "route" in kind or "endpoint" in kind or bool(rec.get("route"))
+
+
+def _is_cochange_record(rec: dict[str, Any]) -> bool:
+    rel = str(rec.get("relation") or "").strip().lower()
+    return rel in _VORPAL_COCHANGE_RELATIONS or bool(rec.get("cochange"))
+
+
+def _accumulate_impact_record(
+    acc: dict[str, dict[str, Any]],
+    rec: Any,
+    idx: int,
+    root: Path | None,
+    base: str = "",
+) -> tuple[int, int, int]:
+    if not isinstance(rec, dict):
+        raise ValueError(f"vorpal impact records[{idx}] must be a JSON object")
+    fp = _normalize_vorpal_path(rec.get("path") or rec.get("file"), root, base)
+    if not fp:
+        return 0, 0, 0
+    depth = _record_depth(rec)
+    is_direct = 1 if depth == 1 else 0
+    is_route = 1 if _is_route_record(rec) else 0
+    is_cochange = 1 if _is_cochange_record(rec) else 0
+    slot = acc.setdefault(fp, {
+        "vorpal_impact_hits": 0,
+        "vorpal_impact_direct": 0,
+        "vorpal_impact_routes": 0,
+        "vorpal_impact_cochange": 0,
+        "vorpal_impact_min_depth": None,
+    })
+    slot["vorpal_impact_hits"] += 1
+    slot["vorpal_impact_direct"] += is_direct
+    slot["vorpal_impact_routes"] += is_route
+    slot["vorpal_impact_cochange"] += is_cochange
+    prev_depth = slot["vorpal_impact_min_depth"]
+    if depth is not None and (prev_depth is None or depth < prev_depth):
+        slot["vorpal_impact_min_depth"] = depth
+    return is_direct, is_route, is_cochange
+
+
+def parse_vorpal_impact(raw: Any, repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Parse `vorpal graph impact --format json` into normalized per-file features and summary."""
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict):
+        raise ValueError("vorpal impact payload must be a JSON object")
+    records = data.get("records")
+    if not isinstance(records, list):
+        raise ValueError("vorpal impact payload must contain a 'records' list")
+    root = Path(repo_root).expanduser() if repo_root else None
+    raw_base = data.get("base")
+    base = raw_base.strip() if isinstance(raw_base, str) else ""
+    acc: dict[str, dict[str, Any]] = {}
+    direct_total, route_total, cochange_total = 0, 0, 0
+    for idx, rec in enumerate(records):
+        d_inc, r_inc, c_inc = _accumulate_impact_record(acc, rec, idx, root, base)
+        direct_total += d_inc
+        route_total += r_inc
+        cochange_total += c_inc
+    file_features = {fp: acc[fp] for fp in sorted(acc)}
+    outside_raw = data.get("outsideScopeByDir")
+    if outside_raw is None:
+        outside_raw = data.get("outsideByDir")
+    outside_by_dir = _parse_outside_by_dir(outside_raw)
+    summary: dict[str, Any] = {
+        "total": _safe_nonneg_int(data.get("total"), len(records)),
+        "records_count": len(records),
+        "impacted_files_count": len(file_features),
+        "impacted_files": list(file_features.keys()),
+        "changed_files": _count_field(data.get("changedFiles")),
+        "missing_files": _count_field(data.get("missingFiles")),
+        "seeds": _count_field(data.get("seeds")),
+        "frontier": _count_field(data.get("frontier")),
+        "outside_scope": _count_field(data.get("outsideScope")),
+        "outside_by_dir": outside_by_dir,
+        "direct_hits": direct_total,
+        "route_hits": route_total,
+        "cochange_hits": cochange_total,
+        "outcome": str(data["outcome"]) if data.get("outcome") is not None else None,
+        "truncated": bool(data.get("truncated", False)),
+    }
+    return {"file_features": file_features, "summary": summary}
+
+
+def merge_vorpal_impact_features(
+    extra_features: dict[str, dict[str, Any]] | None,
+    impact: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Merge Vorpal per-file impact features into extra_features without overriding caller-supplied keys."""
+    merged: dict[str, dict[str, Any]] = {}
+    raw_file_feats = (
+        impact.get("file_features")
+        if (isinstance(impact, dict) and isinstance(impact.get("file_features"), dict))
+        else impact
+    )
+    vorpal_items = raw_file_feats.items() if isinstance(raw_file_feats, dict) else ()
+    for fp, feats in vorpal_items:
+        if isinstance(feats, dict):
+            merged[str(fp)] = dict(feats)
+    caller_items = extra_features.items() if isinstance(extra_features, dict) else ()
+    for key, feats in caller_items:
+        if isinstance(feats, dict):
+            merged.setdefault(str(key), {}).update(feats)
+    return merged
+
+
+def _atom_file_for_extra(atom: dict[str, Any]) -> str:
+    raw = str(atom.get("file") or "").strip()
+    if not raw:
+        aid = str(atom.get("atom_id") or "")
+        raw = aid.split(":", 1)[1].strip() if ":" in aid else ""
+    return _normalize_vorpal_path(raw, None)
+
+
+def _enrich_single_atom(atom: dict[str, Any], extra: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    fp = _atom_file_for_extra(atom)
+    aid = str(atom.get("atom_id") or "")
+    file_feats = extra.get(fp) if fp else None
+    atom_feats = extra.get(aid) if aid else None
+    if not isinstance(file_feats, dict) and not isinstance(atom_feats, dict):
+        return atom
+    merged_feats: dict[str, Any] = {}
+    if isinstance(file_feats, dict):
+        merged_feats.update(file_feats)
+    if isinstance(atom_feats, dict):
+        merged_feats.update(atom_feats)
+    existing = atom.get("features")
+    if isinstance(existing, dict):
+        merged_feats.update(existing)
+    return {**atom, "features": merged_feats}
+
+
+def apply_extra_features_to_atoms(
+    atoms: list[dict[str, Any]] | None,
+    extra_features: dict[str, dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Attach extra_features onto atom dicts without mutating inputs or overriding caller-supplied features."""
+    if atoms is None or not extra_features:
+        return atoms
+    return [_enrich_single_atom(a, extra_features) if isinstance(a, dict) else a for a in atoms]

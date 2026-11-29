@@ -26,6 +26,8 @@ from astack_ledger import (  # noqa: E402
     fit_atom_risk_mixture,
     fit_clustering_phi,
     invert_risk_to_mass,
+    merge_vorpal_impact_features,
+    parse_vorpal_impact,
     residual_risk_with_bracket,
     score_vectors,
 )
@@ -637,6 +639,105 @@ class ReviewLedgerTest(unittest.TestCase):
             self.assertNotIn("gpt-5.4", assigned, f"globally blocked model must not be dispatched to {vo['name']}")
             self.assertEqual(len(vo["next_models"]), 2)
 
+        # OpenAI cybersecurity-risk phrasing ("This content was flagged for possible cybersecurity risk...")
+        # in a failed receipt MUST classify as blocked and promote globally across ALL vectors (including wave 2)!
+        cyber_block = eval_json({
+            "reviewer_pool": pool_1m[:3],
+            "budget": {"budget_minutes": 6.0, "elapsed_minutes": 0.0},
+            "vectors": [
+                {"name": "planner-dialect", "risk": 0.85, "mass": 8.0, "gap_mass": 4.0},
+                {"name": "wal-storage", "risk": 0.85, "mass": 8.0, "gap_mass": 4.0},
+            ],
+            "dispatch_receipts": [
+                {
+                    "run_id": "r-cyber-1", "state": "failed", "role": "reviewer", "vector": "planner-dialect",
+                    "provider": "openai", "model": "gpt-5.4", "exit_code": 1, "timed_out": False,
+                    "note": "This content was flagged for possible cybersecurity risk and cannot be processed.",
+                    "timestamp": "2026-11-28T08:00:00Z", "finished_at": "2026-11-28T08:00:05Z",
+                },
+            ],
+        })
+        for vo in cyber_block["vectors"]:
+            assigned = {m["model"] for m in vo["next_models"]}
+            self.assertNotIn("gpt-5.4", assigned, f"cybersecurity-flagged model must be globally unreachable on {vo['name']}")
+        self.assertTrue(any(c.get("model") == "openai/gpt-5.4" and "blocked:" in c.get("reason", "") for c in cyber_block["could_not_test"]))
+
+        # Structural defense: even an unrecognized vendor error failing across >=2 distinct vectors with 0 completions
+        # MUST promote globally so Wave 2 never keeps feeding doomed slots to a broken/filtered model!
+        unseen_sys = eval_json({
+            "reviewer_pool": pool_1m[:3],
+            "budget": {"budget_minutes": 9.0, "elapsed_minutes": 0.0},
+            "vectors": [
+                {"name": "v1", "risk": 0.85, "mass": 4.0},
+                {"name": "v2", "risk": 0.85, "mass": 4.0},
+                {"name": "v3", "risk": 0.85, "mass": 4.0},
+            ],
+            "dispatch_receipts": [
+                {"run_id": "r-u1", "state": "failed", "role": "reviewer", "vector": "v1", "provider": "openai", "model": "gpt-5.4", "exit_code": 1, "note": "upstream automated screening rejected request"},
+                {"run_id": "r-u2", "state": "failed", "role": "reviewer", "vector": "v2", "provider": "openai", "model": "gpt-5.4", "exit_code": 1, "note": "upstream automated screening rejected request"},
+            ],
+        })
+        v3_assigned = {m["model"] for m in {v["name"]: v for v in unseen_sys["vectors"]}["v3"]["next_models"]}
+        self.assertNotIn("gpt-5.4", v3_assigned)
+        self.assertTrue(any("failed across 2 vectors with 0 completions" in c.get("reason", "") for c in unseen_sys["could_not_test"]))
+
+        # Negative filter-marker test: ordinary database/code error strings (even with 'blocked due to',
+        # 'policy violation', 'request was flagged', 'output blocked', etc.) MUST stay vector-scoped (NOT globally banned)!
+        for benign_note in (
+            "thread panicked: writer blocked due to WAL lock held by reader",
+            "eviction policy violation: page 12 pinned",
+            "request was flagged stale by checkpoint",
+            "test output blocked on pipe; SIGPIPE",
+            "test blocked_reader_wakes ... FAILED",
+            "no method named policy on moderation_queue; cybersecurity_risk field",
+            "retry_policy assertion failed",
+            "row was flagged as dirty during compaction",
+            "guardrail_check exited with status 1",
+            "libsql namespace config keys: block_reads, block_writes, block_reason",
+        ):
+            benign_fail = eval_json({
+                "reviewer_pool": pool_1m[:3],
+                "budget": {"budget_minutes": 6.0, "elapsed_minutes": 0.0},
+                "vectors": [
+                    {"name": "planner-dialect", "risk": 0.85, "mass": 8.0},
+                    {"name": "wal-storage", "risk": 0.85, "mass": 8.0},
+                ],
+                "dispatch_receipts": [
+                    {
+                        "run_id": "r-benign", "state": "failed", "role": "reviewer", "vector": "planner-dialect",
+                        "provider": "openai", "model": "gpt-5.4", "exit_code": 1, "note": benign_note,
+                    },
+                ],
+            })
+            wal_assigned = {m["model"] for m in {v["name"]: v for v in benign_fail["vectors"]}["wal-storage"]["next_models"]}
+            self.assertIn("gpt-5.4", wal_assigned, f"benign note {benign_note!r} must NOT globally ban gpt-5.4")
+
+        # Real verbatim provider filter messages across OpenAI, Anthropic, Google, and Bedrock MUST classify as blocked!
+        for real_refusal in (
+            "This content was flagged for possible cybersecurity risk and cannot be processed.",
+            "OpenAI API error: invalid_prompt (potentially violating our usage policy)",
+            "finish_reason: content_filter",
+            "Output blocked by content filtering policy",
+            "FinishReason.PROHIBITED_CONTENT",
+            "stopReason: guardrail_intervened",
+        ):
+            refusal_res = eval_json({
+                "reviewer_pool": pool_1m[:3],
+                "budget": {"budget_minutes": 6.0, "elapsed_minutes": 0.0},
+                "vectors": [
+                    {"name": "planner-dialect", "risk": 0.85, "mass": 8.0},
+                    {"name": "wal-storage", "risk": 0.85, "mass": 8.0},
+                ],
+                "dispatch_receipts": [
+                    {
+                        "run_id": "r-refusal", "state": "failed", "role": "reviewer", "vector": "planner-dialect",
+                        "provider": "openai", "model": "gpt-5.4", "exit_code": 1, "note": real_refusal,
+                    },
+                ],
+            })
+            wal_assigned = {m["model"] for m in {v["name"]: v for v in refusal_res["vectors"]}["wal-storage"]["next_models"]}
+            self.assertNotIn("gpt-5.4", wal_assigned, f"provider refusal {real_refusal!r} MUST globally block gpt-5.4")
+
         # 5b) Explicit contradictory input (same model BOTH completed AND failed on one vector) MUST raise exit 2 (R8 regression)!
         contradictory = run_ledger({
             "reviewer_pool": pool_1m[:3],
@@ -1107,6 +1208,696 @@ class ReviewLedgerTest(unittest.TestCase):
         self.assertEqual(diag["level_status"], "unverified")
         self.assertNotIn("level_trusted", diag)
         self.assertNotIn("fix_rate_stable", diag)
+
+    def test_large_changeset_branch_hazard_atom_coverage_discovery_cohorts_and_adaptive_splitting(self):
+        pool_1m = [{**m, "cost_minutes": 1.0} for m in POOL_4]
+
+        # --- Branch 1A: Branch-calibrated D=0 stopping (level-invariant, 0 overhead on clean branches) ---
+        def _branch_payload(scale: float, sibling_bugs: list[str], budget_spent: bool = False) -> dict:
+            return {
+                "reviewer_pool": pool_1m,
+                "budget": {"budget_minutes": 6.0, "elapsed_minutes": 6.0 if budget_spent else 2.0},
+                "vectors": [
+                    {
+                        "name": "store", "risk": 0.90, "phi": 0.25,
+                        "commit_masses": {f"s{i}": 0.6 * scale for i in range(10)},
+                    },
+                    {
+                        "name": "wal-storage", "risk": 0.85, "phi": 0.25,
+                        "commit_masses": {f"w{i}": 0.4 * scale for i in range(10)},
+                    },
+                    {
+                        "name": "gates-standards", "risk": 0.20, "phi": 0.25,
+                        "commit_masses": {"g0": 0.1 * scale, "g1": 0.1 * scale},
+                    },
+                ],
+                "reviews": [
+                    {"vector": "store", "provider": "anthropic", "model": "claude-opus-4-6", "verified": sibling_bugs[:5]},
+                    {"vector": "store", "provider": "openai", "model": "gpt-5.4", "verified": sibling_bugs[5:]},
+                    {"vector": "wal-storage", "provider": "anthropic", "model": "claude-opus-4-6", "verified": []},
+                    {"vector": "wal-storage", "provider": "openai", "model": "gpt-5.4", "verified": []},
+                    {"vector": "gates-standards", "provider": "anthropic", "model": "claude-opus-4-6", "verified": []},
+                    {"vector": "gates-standards", "provider": "openai", "model": "gpt-5.4", "verified": []},
+                ],
+            }
+
+        # Clean branch (D_branch = 0): zero extra spend!
+        clean_res = eval_json(_branch_payload(1.0, []))
+        self.assertEqual(clean_res["overall"], "complete")
+        for vo in clean_res["vectors"]:
+            self.assertEqual(vo["action"], "stop")
+            self.assertEqual(vo["branch_expected_unfound"], 0.0)
+
+        # Bug-heavy branch (D_branch = 10 on store): large sibling wal-storage stays open (U_hat >= 1) and recharges
+        # even when budget is spent, while tiny gates-standards (U_hat < 1) closes clean! 100% level-invariant!
+        bugs10 = [f"GT{i}" for i in range(1, 11)]
+        hot_1x = eval_json(_branch_payload(1.0, bugs10, budget_spent=True))
+        hot_10x = eval_json(_branch_payload(10.0, bugs10, budget_spent=True))
+        v1 = {v["name"]: v for v in hot_1x["vectors"]}
+        v10 = {v["name"]: v for v in hot_10x["vectors"]}
+        self.assertGreaterEqual(v1["wal-storage"]["branch_expected_unfound"], 1.0)
+        self.assertAlmostEqual(v1["wal-storage"]["branch_expected_unfound"], v10["wal-storage"]["branch_expected_unfound"], places=5)
+        self.assertEqual(v1["wal-storage"]["action"], "continue")
+        self.assertEqual(v1["wal-storage"]["reason"], "branch_empirical_hazard_above_one_bug")
+        self.assertEqual(v1["wal-storage"]["next_models"][0]["review_mode"], "discovery")
+        self.assertLess(v1["gates-standards"]["branch_expected_unfound"], 1.0)
+        self.assertEqual(v1["gates-standards"]["action"], "stop")
+        self.assertFalse(v1["gates-standards"]["branch_hazard_held"])
+        self.assertTrue(v1["wal-storage"]["branch_hazard_held"])
+        self.assertGreaterEqual(hot_1x["risk_allocation"]["recharged_slots"], 1)
+
+        # Partition invariance (v10 GT1/GT6 regression): slicing wal-storage into 3 smaller vectors (each u_hat < 1.0,
+        # sum >= 1.0) MUST STILL hold all 3 symmetric slices open while closing tiny gates-standards (0.08 < 1.0)!
+        sliced_payload = {
+            "reviewer_pool": pool_1m,
+            "budget": {"budget_minutes": 10.0, "elapsed_minutes": 10.0},
+            "vectors": [
+                {"name": "store", "risk": 0.90, "phi": 0.25, "commit_masses": {f"s{i}": 0.6 for i in range(10)}},
+                {"name": "wal-a", "risk": 0.70, "phi": 0.25, "commit_masses": {f"wa{i}": 0.4 for i in range(4)}},
+                {"name": "wal-b", "risk": 0.70, "phi": 0.25, "commit_masses": {f"wb{i}": 0.4 for i in range(4)}},
+                {"name": "wal-c", "risk": 0.70, "phi": 0.25, "commit_masses": {f"wc{i}": 0.4 for i in range(4)}},
+                {"name": "gates-standards", "risk": 0.20, "phi": 0.25, "commit_masses": {"g0": 0.1, "g1": 0.1}},
+            ],
+            "reviews": [
+                {"vector": "store", "provider": "anthropic", "model": "claude-opus-4-6", "verified": bugs10[:5]},
+                {"vector": "store", "provider": "openai", "model": "gpt-5.4", "verified": bugs10[5:]},
+                *[
+                    {"vector": vn, "provider": prov, "model": mod, "verified": []}
+                    for vn in ("wal-a", "wal-b", "wal-c", "gates-standards")
+                    for prov, mod in (("anthropic", "claude-opus-4-6"), ("openai", "gpt-5.4"))
+                ],
+            ],
+        }
+        sliced_res = eval_json(sliced_payload)
+        sv_map = {v["name"]: v for v in sliced_res["vectors"]}
+        for wn in ("wal-a", "wal-b", "wal-c"):
+            self.assertLess(sv_map[wn]["branch_expected_unfound"], 1.0)
+            self.assertTrue(sv_map[wn]["branch_hazard_held"])
+            self.assertEqual(sv_map[wn]["action"], "continue")
+            self.assertEqual(sv_map[wn]["reason"], "branch_empirical_hazard_above_one_bug")
+        self.assertEqual(sv_map["gates-standards"]["action"], "stop")
+        self.assertFalse(sv_map["gates-standards"]["branch_hazard_held"])
+        self.assertGreaterEqual(sliced_res["risk_allocation"]["branch_empirical_hazard"]["branch_clean_expected_unfound"], 1.0)
+
+        # Wave-1 executable oracle advisory: top above-mean risky vectors AND small stateful_seam=True vectors
+        # emit wave1_oracle_recommended=True in advisory_actions (without polluting next_actions), while small non-stateful
+        # or already oracle_checked / seam-backed vectors stay silent!
+        w1_oracle_res = eval_json({
+            "reviewer_pool": pool_1m,
+            "budget": {"budget_minutes": 12.0, "elapsed_minutes": 0.0},
+            "seams": [{"seam": "verified-seam", "verdict": "clean", "cases_run": 100, "cases_failed": 0}],
+            "vectors": [
+                {"name": "core-engine", "risk": 0.90, "mass": 8.0},
+                {"name": "sqlite-format", "risk": 0.45, "mass": 1.0, "stateful_seam": True},
+                {"name": "small-cli", "risk": 0.30, "mass": 1.0},
+                {"name": "already-checked", "risk": 0.85, "mass": 6.0, "oracle_checked": True},
+                {"name": "seam-vec", "risk": 0.85, "mass": 6.0, "seams": ["verified-seam"]},
+            ],
+            "reviews": [],
+        })
+        w1_by_v = {v["name"]: v for v in w1_oracle_res["vectors"]}
+        self.assertTrue(w1_by_v["core-engine"]["wave1_oracle_recommended"])
+        self.assertTrue(w1_by_v["sqlite-format"]["wave1_oracle_recommended"])
+        self.assertFalse(w1_by_v["small-cli"]["wave1_oracle_recommended"])
+        self.assertFalse(w1_by_v["already-checked"]["wave1_oracle_recommended"])
+        self.assertFalse(w1_by_v["seam-vec"]["wave1_oracle_recommended"])
+        self.assertTrue(any("core-engine: run parallel Wave-1" in a for a in w1_oracle_res["advisory_actions"]))
+        self.assertTrue(any("sqlite-format: run parallel Wave-1" in a for a in w1_oracle_res["advisory_actions"]))
+        self.assertEqual(len(w1_oracle_res["next_actions"]), 5)  # strictly 1:1 with dispatchable vectors!
+
+        # --- Branch 1B: audited_atoms coverage (Pick 1A + Pick 2A) ---
+        # With measured catch table M(2)=0.0, M(0)=1.0, unread commits keep residual_risk > 0 and block clean stop!
+        unread_payload = {
+            "reviewer_pool": pool_1m,
+            "catch_table": {"provenance": "measured", "miss_by_k": {"1": 0.2, "2": 0.0, "3": 0.0, "4": 0.0}},
+            "budget": {"budget_minutes": 6.0, "elapsed_minutes": 2.0},
+            "vectors": [
+                {"name": "wal-storage", "risk": 0.80, "commit_masses": {"c1": 0.5, "c2": 0.5, "c3": 0.5, "c4": 0.5}},
+            ],
+            "reviews": [
+                {"vector": "wal-storage", "provider": "anthropic", "model": "claude-opus-4-6", "verified": [], "audited_atoms": ["c1", "c2"]},
+                {"vector": "wal-storage", "provider": "openai", "model": "gpt-5.4", "verified": [], "audited_atoms": ["c1", "c2"]},
+            ],
+        }
+        un_open = eval_json(unread_payload)
+        w_un = un_open["vectors"][0]
+        self.assertEqual(w_un["atom_coverage"], 0.5)
+        self.assertEqual(w_un["unaudited_atoms"], ["c3", "c4"])
+        self.assertGreater(w_un["residual_risk"], 0.5)  # c3, c4 stay at M(0)=1.0!
+        self.assertEqual(w_un["action"], "continue")
+        self.assertEqual(w_un["reason"], "unaudited_atoms_remaining")
+        self.assertTrue(any("unaudited=c3,c4" in a for a in un_open["next_actions"]))
+
+        # Pick 2A: on a D_branch=0 branch with budget_done, unread atoms NEVER mint free recharge AND never close clean!
+        unread_done = eval_json({**unread_payload, "budget": {"budget_minutes": 2.0, "elapsed_minutes": 2.0}})
+        self.assertEqual(unread_done["risk_allocation"]["recharged_slots"], 0)
+        self.assertEqual(unread_done["vectors"][0]["action"], "flag")
+        self.assertEqual(unread_done["vectors"][0]["reason"], "unaudited_atoms_budget_exhausted")
+        self.assertTrue(unread_done["vectors"][0]["landing_blocked"])
+
+        # --- Branch 2A & 2B: blind -> discovery cohort isolation (Option 2-A) + oracle amplification ---
+        # Disjoint Wave-1 singletons switch Wave 2 to discovery skipping proven bugs; unanimous stays blind!
+        disjoint_w1 = eval_json({
+            "reviewer_pool": pool_1m,
+            "vectors": [{"name": "planner", "risk": 0.80, "commit_masses": {"c1": 1.0, "c2": 1.0}}],
+            "reviews": [
+                {"vector": "planner", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT19"]},
+                {"vector": "planner", "provider": "openai", "model": "gpt-5.4", "verified": ["GT20"]},
+            ],
+        })
+        p_w1 = disjoint_w1["vectors"][0]
+        self.assertEqual(p_w1["next_review_mode"], "discovery")
+        self.assertEqual(p_w1["exclude_known_blockers"], ["GT19", "GT20"])
+        self.assertTrue(all(m["review_mode"] == "discovery" for m in p_w1["next_models"]))
+        self.assertTrue(p_w1["oracle_amplification_recommended"])
+        self.assertTrue(any("amplify 2 proven blocker(s)" in a for a in disjoint_w1["advisory_actions"]))
+        self.assertEqual(len(disjoint_w1["next_actions"]), 1)  # advisory_actions never pollutes next_actions!
+
+        # Unanimous small count stays blind!
+        unanimous_w1 = eval_json({
+            "reviewer_pool": pool_1m,
+            "vectors": [{"name": "planner", "risk": 0.80, "oracle_checked": True, "commit_masses": {"c1": 1.0, "c2": 1.0}}],
+            "reviews": [
+                {"vector": "planner", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT19"]},
+                {"vector": "planner", "provider": "openai", "model": "gpt-5.4", "verified": ["GT19"]},
+            ],
+        })
+        self.assertEqual(unanimous_w1["vectors"][0]["next_review_mode"], "blind")
+        self.assertEqual(unanimous_w1["vectors"][0]["exclude_known_blockers"], [])
+        self.assertFalse(unanimous_w1["vectors"][0]["oracle_amplification_recommended"])
+        self.assertEqual(unanimous_w1["advisory_actions"], [])
+
+        # 2 clean discovery runs skipping GT19/GT20 close cleanly (no overlap corruption!)
+        disc_clean = eval_json({
+            "reviewer_pool": pool_1m,
+            "vectors": [{"name": "planner", "risk": 0.80, "oracle_checked": True, "commit_masses": {"c1": 1.0, "c2": 1.0}}],
+            "reviews": [
+                {"vector": "planner", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT19"], "review_mode": "blind"},
+                {"vector": "planner", "provider": "openai", "model": "gpt-5.4", "verified": ["GT20"], "review_mode": "blind"},
+                {"vector": "planner", "provider": "google", "model": "gemini-2.5-pro", "verified": [], "review_mode": "discovery", "excluded_blockers": ["GT19", "GT20"]},
+                {"vector": "planner", "provider": "anthropic", "model": "claude-sonnet-4-6", "verified": [], "review_mode": "discovery", "excluded_blockers": ["GT19", "GT20"]},
+            ],
+        })
+        self.assertEqual(disc_clean["vectors"][0]["observed_blockers"], 2)
+        self.assertEqual(disc_clean["vectors"][0]["action"], "stop")
+        self.assertEqual(disc_clean["vectors"][0]["verdict"], "fix_and_rereview")
+        self.assertEqual(disc_clean["vectors"][0]["reason"], "discovery_cohort_clean_fix_and_rereview")
+
+        # 2 discovery runs finding disjoint net-new GT21/GT22 saturate the 4-model pool -> flags & recommends split!
+        disc_hot = eval_json({
+            "reviewer_pool": pool_1m,
+            "vectors": [{"name": "planner", "risk": 0.80, "oracle_checked": True, "commit_masses": {"c1": 1.0, "c2": 1.0, "c3": 1.0}}],
+            "reviews": [
+                {"vector": "planner", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT19"], "review_mode": "blind", "audited_atoms": ["c1"]},
+                {"vector": "planner", "provider": "openai", "model": "gpt-5.4", "verified": ["GT20"], "review_mode": "blind", "audited_atoms": ["c1"]},
+                {"vector": "planner", "provider": "google", "model": "gemini-2.5-pro", "verified": ["GT21"], "review_mode": "discovery", "excluded_blockers": ["GT19", "GT20"], "audited_atoms": ["c2"]},
+                {"vector": "planner", "provider": "anthropic", "model": "claude-sonnet-4-6", "verified": ["GT22"], "review_mode": "discovery", "excluded_blockers": ["GT19", "GT20"], "audited_atoms": ["c2"]},
+            ],
+        })
+        dh = disc_hot["vectors"][0]
+        self.assertEqual(dh["observed_blockers"], 4)
+        self.assertEqual(dh["action"], "flag")
+        self.assertEqual(dh["reason"], "pool_exhausted_with_open_singletons")
+        self.assertTrue(dh["split_recommended"])
+        self.assertEqual(dh["split_focus_atoms"], ["c3"])  # prioritizes unread atom c3!
+        self.assertTrue(any("split into disjoint sub-vectors" in a for a in disc_hot["advisory_actions"]))
+
+        # 1-atom saturated vector CANNOT split -> split_recommended=False!
+        one_atom_sat = eval_json({
+            "reviewer_pool": pool_1m[:2],
+            "vectors": [{"name": "tiny", "risk": 0.70, "commit_masses": {"only_c": 1.0}}],
+            "reviews": [
+                {"vector": "tiny", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["b1"]},
+                {"vector": "tiny", "provider": "openai", "model": "gpt-5.4", "verified": ["b2"]},
+            ],
+        })
+        self.assertFalse(one_atom_sat["vectors"][0]["split_recommended"])
+
+        # --- Branch 3A: split_into lineage (zero double-counting + Pick 3-A child review_mode + strict validation) ---
+        split_res = eval_json({
+            "reviewer_pool": pool_1m,
+            "vectors": [
+                {"name": "planner", "risk": 0.90, "commit_masses": {"c1": 1.0, "c2": 1.0, "c3": 1.0}, "split_into": ["planner/read", "planner/unread"]},
+                {"name": "planner/read", "risk": 0.80, "commit_masses": {"c1": 1.0, "c2": 1.0}},
+                {"name": "planner/unread", "risk": 0.60, "commit_masses": {"c3": 1.0}},
+            ],
+            "reviews": [
+                {"vector": "planner", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT19"], "audited_atoms": ["c1"]},
+                {"vector": "planner", "provider": "openai", "model": "gpt-5.4", "verified": ["GT20"], "audited_atoms": ["c2"]},
+            ],
+        })
+        sp_by_v = {v["name"]: v for v in split_res["vectors"]}
+        self.assertEqual(sp_by_v["planner"]["action"], "stop")
+        self.assertEqual(sp_by_v["planner"]["verdict"], "split")
+        self.assertTrue(sp_by_v["planner"]["landing_blocked"])  # parent's GT19/GT20 still block landing until fixed!
+        # Zero double-counting: change_mass equals children alone (2.0 + 1.0 = 3.0, NOT 6.0!)
+        self.assertAlmostEqual(split_res["change_mass"], 3.0, places=5)
+        self.assertEqual(split_res["risk_allocation"]["branch_empirical_hazard"]["branch_observed_blockers"], 2)
+        # Bug 4 (S1/K3): outcome_record rolls up split subtree so parent bugs NEVER vanish from calibration!
+        oc_by_v = {v["name"]: v for v in split_res["outcome_record"]["vectors"]}
+        self.assertEqual(list(oc_by_v.keys()), ["planner"])
+        self.assertEqual(oc_by_v["planner"]["observed_blockers"], 2)
+        self.assertGreaterEqual(oc_by_v["planner"]["reviewers_completed"], 1)
+        # Pick 3-A: unread child starts blind; partially-read child starts discovery excluding parent bugs!
+        self.assertEqual(sp_by_v["planner/unread"]["next_review_mode"], "blind")
+        self.assertEqual(sp_by_v["planner/unread"]["exclude_known_blockers"], [])
+        self.assertEqual(sp_by_v["planner/read"]["next_review_mode"], "discovery")
+        self.assertEqual(sp_by_v["planner/read"]["exclude_known_blockers"], ["GT19", "GT20"])
+        self.assertGreaterEqual(len(sp_by_v["planner/read"]["next_models"]), 1)
+
+        # Bug 3 (K3): after 1st discovery review on split child, child STAYS discovery (never flips back to blind!)
+        # with parent's skip list intact, and re-reporting a parent bug without excluded_blockers does NOT count as net-new!
+        k3_w1 = eval_json({
+            "reviewer_pool": pool_1m,
+            "budget": {"budget_minutes": 4.0, "elapsed_minutes": 4.0, "max_budget_minutes": 8.0},
+            "vectors": [
+                {"name": "amphora", "risk": 0.90, "commit_masses": {"c1": 1.0, "c2": 1.0, "c3": 1.0}, "split_into": ["amphora/a", "amphora/b"]},
+                {"name": "amphora/a", "risk": 0.70, "commit_masses": {"c1": 1.0, "c2": 1.0}},
+                {"name": "amphora/b", "risk": 0.50, "commit_masses": {"c3": 1.0}},
+            ],
+            "reviews": [
+                {"vector": "amphora", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT1", "GT2"], "audited_atoms": ["c1", "c2"]},
+                {"vector": "amphora", "provider": "openai", "model": "gpt-5.4", "verified": ["GT3", "GT4"], "audited_atoms": ["c1", "c2"]},
+                # 1st discovery run on amphora/a re-reports GT1 WITHOUT filling excluded_blockers
+                {"vector": "amphora/a", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT1"], "review_mode": "discovery", "audited_atoms": ["c1", "c2"]},
+            ],
+        })
+        k3_by_v = {v["name"]: v for v in k3_w1["vectors"]}
+        self.assertEqual(k3_by_v["amphora/a"]["action"], "continue")
+        self.assertEqual(k3_by_v["amphora/a"]["reason"], "second_discovery_model_required")
+        self.assertEqual(k3_by_v["amphora/a"]["next_review_mode"], "discovery")
+        self.assertEqual(k3_by_v["amphora/a"]["exclude_known_blockers"], ["GT1", "GT2", "GT3", "GT4"])
+        self.assertGreaterEqual(k3_w1["risk_allocation"]["recharged_slots"], 1)
+        # 2nd discovery run on amphora/a also re-reports GT2 (omitting excluded_blockers) -> closes discovery cleanly!
+        k3_w2 = eval_json({
+            "reviewer_pool": pool_1m,
+            "vectors": [
+                {"name": "amphora", "risk": 0.90, "commit_masses": {"c1": 1.0, "c2": 1.0, "c3": 1.0}, "split_into": ["amphora/a", "amphora/b"]},
+                {"name": "amphora/a", "risk": 0.70, "commit_masses": {"c1": 1.0, "c2": 1.0}},
+                {"name": "amphora/b", "risk": 0.50, "commit_masses": {"c3": 1.0}},
+            ],
+            "reviews": [
+                {"vector": "amphora", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT1", "GT2"], "audited_atoms": ["c1", "c2"]},
+                {"vector": "amphora", "provider": "openai", "model": "gpt-5.4", "verified": ["GT3", "GT4"], "audited_atoms": ["c1", "c2"]},
+                {"vector": "amphora/a", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT1"], "review_mode": "discovery", "audited_atoms": ["c1", "c2"]},
+                {"vector": "amphora/a", "provider": "openai", "model": "gpt-5.4", "verified": ["GT2"], "review_mode": "discovery", "audited_atoms": ["c1", "c2"]},
+                {"vector": "amphora/b", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["GT5"], "review_mode": "blind", "audited_atoms": ["c3"]},
+                {"vector": "amphora/b", "provider": "openai", "model": "gpt-5.4", "verified": ["GT5"], "review_mode": "blind", "audited_atoms": ["c3"]},
+            ],
+        })
+        k3_w2_v = {v["name"]: v for v in k3_w2["vectors"]}
+        self.assertEqual(k3_w2_v["amphora/a"]["action"], "stop")
+        self.assertEqual(k3_w2_v["amphora/a"]["reason"], "discovery_cohort_clean_fix_and_rereview")
+        # outcome_record rolls up ALL 4 parent bugs + 1 child bug = 5 deduplicated bugs on amphora!
+        k3_oc = {v["name"]: v for v in k3_w2["outcome_record"]["vectors"]}
+        self.assertEqual(k3_oc["amphora"]["observed_blockers"], 5)
+
+        # Bug 2 (K1 vs K2): discovery reviewer re-reporting a lead-proven known_blocker WITHOUT excluded_blockers
+        # matches clean discovery identically (never flips closed -> flagged/split)!
+        k1_payload = {
+            "reviewer_pool": pool_1m[:2],
+            "vectors": [{"name": "mem", "risk": 0.70, "known_blockers": ["LEAD-1"], "commit_masses": {"c1": 1.0, "c2": 1.0}}],
+            "reviews": [
+                {"vector": "mem", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["LEAD-1"], "review_mode": "discovery", "excluded_blockers": ["LEAD-1"]},
+                {"vector": "mem", "provider": "openai", "model": "gpt-5.4", "verified": [], "review_mode": "discovery", "excluded_blockers": ["LEAD-1"]},
+            ],
+        }
+        k2_payload = {
+            "reviewer_pool": pool_1m[:2],
+            "vectors": [{"name": "mem", "risk": 0.70, "known_blockers": ["LEAD-1"], "commit_masses": {"c1": 1.0, "c2": 1.0}}],
+            "reviews": [
+                {"vector": "mem", "provider": "anthropic", "model": "claude-opus-4-6", "verified": ["LEAD-1"], "review_mode": "discovery"},
+                {"vector": "mem", "provider": "openai", "model": "gpt-5.4", "verified": [], "review_mode": "discovery"},
+            ],
+        }
+        k1_res, k2_res = eval_json(k1_payload), eval_json(k2_payload)
+        self.assertEqual(k1_res["vectors"][0]["action"], "stop")
+        self.assertEqual(k1_res["vectors"][0]["reason"], "discovery_cohort_clean_fix_and_rereview")
+        self.assertEqual(k2_res["vectors"][0]["action"], "stop")
+        self.assertEqual(k2_res["vectors"][0]["reason"], "discovery_cohort_clean_fix_and_rereview")
+        self.assertFalse(k2_res["vectors"][0]["split_recommended"])
+
+        # Bug 1 (C2): canonical atom_masses (<sha>:<file>) resolves bare file paths, short-SHA commit:file, and commit SHAs,
+        # enables splitting a 1-commit multi-file vector, and rejects unmatched atom names with exit 2 (never silent 0%)!
+        scored_atoms_res = score_vectors(
+            [{"name": "wal", "atoms": ["abcdef1234:src/wal.rs", "abcdef1234:src/lock.rs", "9876543210:src/wal.rs"]}],
+            train_atoms=[
+                {"atom_id": "t1:src/wal.rs", "order": 0, "commit": "t1", "file": "src/wal.rs", "features": {"lines_changed": 50}, "fault_within_horizon": True},
+                {"atom_id": "t2:src/lock.rs", "order": 1, "commit": "t2", "file": "src/lock.rs", "features": {"lines_changed": 10}, "fault_within_horizon": False},
+            ],
+            candidate_atoms=[
+                {"atom_id": "abcdef1234:src/wal.rs", "commit": "abcdef1234", "file": "src/wal.rs", "features": {"lines_changed": 80}},
+                {"atom_id": "abcdef1234:src/lock.rs", "commit": "abcdef1234", "file": "src/lock.rs", "features": {"lines_changed": 40}},
+                {"atom_id": "9876543210:src/wal.rs", "commit": "9876543210", "file": "src/wal.rs", "features": {"lines_changed": 30}},
+            ],
+        )
+        sv = scored_atoms_res["vectors"][0]
+        self.assertEqual(set(sv["atom_masses"]), {"abcdef1234:src/wal.rs", "abcdef1234:src/lock.rs", "9876543210:src/wal.rs"})
+        # Reviewer reporting bare file paths closes cleanly at 100% coverage!
+        c2_ok = eval_json({
+            "reviewer_pool": pool_1m,
+            "vectors": [sv],
+            "reviews": [
+                {"vector": "wal", "provider": "anthropic", "model": "claude-opus-4-6", "verified": [], "audited_atoms": ["./src/wal.rs", "abcdef12:src/lock.rs"]},
+                {"vector": "wal", "provider": "openai", "model": "gpt-5.4", "verified": [], "audited_atoms": ["src/wal.rs", "src/lock.rs"]},
+            ],
+        })
+        self.assertEqual(c2_ok["vectors"][0]["atom_coverage"], 1.0)
+        self.assertEqual(c2_ok["vectors"][0]["action"], "stop")
+        self.assertEqual(c2_ok["vectors"][0]["reason"], "independent_models_clean")
+        # Passing file path against a bare-commit vector (no atom_masses) fails fast with exit 2 instead of silent 0%!
+        c2_mismatch = run_ledger({
+            "reviewer_pool": pool_1m,
+            "vectors": [{"name": "wal", "risk": 0.70, "commit_masses": {"abcdef1234": 0.6, "9876543210": 0.4}}],
+            "reviews": [
+                {"vector": "wal", "provider": "anthropic", "model": "claude-opus-4-6", "verified": [], "audited_atoms": ["src/wal.rs"]},
+            ],
+        })
+        self.assertEqual(c2_mismatch.returncode, 2)
+        self.assertIn("matches no atom", c2_mismatch.stderr)
+
+        # Bug 6 (C4): multi-atom vector flagged gap_brief_unrun_pool_exhausted with unread atoms sets split_recommended=True!
+        c4_res = eval_json({
+            "reviewer_pool": pool_1m[:3],
+            "vectors": [
+                {"name": "store", "risk": 0.90, "mass": 12.0, "gap_mass": 0.1},
+                {"name": "wal", "risk": 0.60, "gap_mass": 4.0, "commit_masses": {"c1": 0.5, "c2": 0.5, "c3": 0.5}},
+            ],
+            "reviews": [
+                {"vector": "wal", "provider": "anthropic", "model": "claude-opus-4-6", "verified": [], "brief_mode": "standard", "audited_atoms": ["c1"]},
+                {"vector": "wal", "provider": "google", "model": "gemini-2.5-pro", "verified": [], "brief_mode": "standard", "audited_atoms": ["c1"]},
+            ],
+            "failed_reviews": [
+                {"vector": "wal", "provider": "openai", "model": "gpt-5.4", "status": "blocked", "reason": "content_filter", "brief_mode": "gap_brief"},
+            ],
+        })
+        c4_wal = {v["name"]: v for v in c4_res["vectors"]}["wal"]
+        self.assertEqual(c4_wal["reason"], "gap_brief_unrun_pool_exhausted")
+        self.assertTrue(c4_wal["split_recommended"])
+        self.assertEqual(c4_wal["split_focus_atoms"], ["c2", "c3"])
+
+        # Bug 5 (S2 & S3) + overlap / non-shrinking split validations ALL exit 2!
+        bad_overlap = run_ledger({
+            "reviewer_pool": pool_1m,
+            "vectors": [
+                {"name": "p", "risk": 0.8, "commit_masses": {"c1": 1.0, "c2": 1.0, "c3": 1.0}, "split_into": ["p/a", "p/b"]},
+                {"name": "p/a", "risk": 0.6, "commit_masses": {"c1": 1.0, "c2": 1.0}},
+                {"name": "p/b", "risk": 0.6, "commit_masses": {"c2": 1.0, "c3": 1.0}},
+            ],
+            "reviews": [],
+        })
+        self.assertEqual(bad_overlap.returncode, 2)
+        self.assertIn("overlapping atom", bad_overlap.stderr)
+
+        bad_noshrink = run_ledger({
+            "reviewer_pool": pool_1m,
+            "vectors": [
+                {"name": "p", "risk": 0.8, "commit_masses": {"c1": 1.0, "c2": 1.0}, "split_into": ["p/a", "p/b"]},
+                {"name": "p/a", "risk": 0.6, "commit_masses": {"c1": 1.0, "c2": 1.0}},
+                {"name": "p/b", "risk": 0.6, "commit_masses": {"c3": 1.0}},
+            ],
+            "reviews": [],
+        })
+        self.assertEqual(bad_noshrink.returncode, 2)
+        self.assertIn("strictly shrink", bad_noshrink.stderr)
+
+        # S2: children silently dropping parent atoms MUST exit 2!
+        bad_drop = run_ledger({
+            "reviewer_pool": pool_1m,
+            "vectors": [
+                {"name": "p", "risk": 0.8, "commit_masses": {f"c{i}": 0.5 for i in range(16)}, "split_into": ["p/a", "p/b"]},
+                {"name": "p/a", "risk": 0.4, "commit_masses": {"c0": 0.5}},
+                {"name": "p/b", "risk": 0.4, "commit_masses": {"c1": 0.5}},
+            ],
+            "reviews": [],
+        })
+        self.assertEqual(bad_drop.returncode, 2)
+        self.assertIn("drop 14 parent atom", bad_drop.stderr)
+
+        # S3: child smuggling an atom outside parent MUST exit 2!
+        bad_foreign = run_ledger({
+            "reviewer_pool": pool_1m,
+            "vectors": [
+                {"name": "p", "risk": 0.8, "commit_masses": {"c1": 1.0, "c2": 1.0, "c3": 1.0}, "split_into": ["p/a", "p/b"]},
+                {"name": "p/a", "risk": 0.6, "commit_masses": {"c1": 1.0, "c2": 1.0}},
+                {"name": "p/b", "risk": 0.6, "commit_masses": {"c3": 1.0, "foreign_c": 1.0}},
+            ],
+            "reviews": [],
+        })
+        self.assertEqual(bad_foreign.returncode, 2)
+        self.assertIn("not in parent", bad_foreign.stderr)
+
+    def test_checkpoint_handoff_and_settings_pool_enforcement(self):
+        with tempfile.TemporaryDirectory(prefix="astack-rl-ckpt-") as td:
+            tmp = Path(td)
+            ckpt = str(tmp / "auth_2026_11_28_20_45.log")
+            receipts_dir = tmp / "receipts"
+            receipts_dir.mkdir()
+            (receipts_dir / "blocked.receipt.json").write_text(json.dumps({
+                "role": "reviewer",
+                "vector": "auth",
+                "provider": "openai",
+                "model": "gpt-5.4",
+                "state": "blocked",
+                "exit_code": 1,
+                "note": "flagged for possible cybersecurity risk",
+                "checkpoint_file": ckpt,
+            }))
+            settings_path = tmp / "settings.json"
+            settings_path.write_text(json.dumps({
+                "reviewer_pool": [
+                    {"provider": "anthropic", "model": "claude-opus-4-6"},
+                    {"provider": "openai", "model": "gpt-5.4"},
+                    {"provider": "google", "model": "gemini-2.5-pro"},
+                ]
+            }))
+
+            # --settings loads user's setup reviewer_pool when omitted AND --receipts surfaces handoff_checkpoints!
+            res = run_ledger({
+                "vectors": [{"name": "auth", "risk": 0.70, "mass": 3.0}],
+                "reviews": [{"vector": "auth", "provider": "anthropic", "model": "claude-opus-4-6", "verified": []}],
+            }, "--settings", str(settings_path), "--receipts", str(receipts_dir), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = json.loads(res.stdout)
+            v = out["vectors"][0]
+            self.assertEqual(v["handoff_checkpoints"], [ckpt])
+            self.assertEqual(v["next_models"][0]["model"], "gemini-2.5-pro")
+            self.assertIn(f"checkpoint={ckpt}", out["next_actions"][0])
+            self.assertTrue(any(item.get("checkpoint_file") == ckpt for item in out["could_not_test"]))
+
+            # Trying to inject a model not chosen during setup into reviewer_pool MUST exit 2!
+            bad = run_ledger({
+                "reviewer_pool": [{"provider": "openrouter", "model": "unapproved-model"}],
+                "vectors": [{"name": "auth", "risk": 0.70, "mass": 3.0}],
+                "reviews": [],
+            }, "--settings", str(settings_path), "--json")
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("not approved in", bad.stderr)
+
+    def test_vorpal_impact_scoring_repo_direct_atoms_and_validation(self):
+        with tempfile.TemporaryDirectory(prefix="astack-rl-vorpal-") as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            git_env = {
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@example.invalid",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "commit.gpgsign",
+                "GIT_CONFIG_VALUE_0": "false",
+            }
+
+            def g(*args: str) -> str:
+                import os as _os
+                proc = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    capture_output=True, text=True, env={**_os.environ, **git_env}, check=True,
+                )
+                return proc.stdout.strip()
+
+            g("init", "-q", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "src" / "auth.py").write_text("def check(x):\n    return x > 0\n", encoding="utf-8")
+            (repo / "src" / "util.py").write_text("def helper(x):\n    return x\n", encoding="utf-8")
+            g("add", ".")
+            g("commit", "-q", "-m", "initial commit")
+            for idx in range(4):
+                (repo / "src" / "auth.py").write_text(f"def check(x):\n    return x > {idx}\n", encoding="utf-8")
+                (repo / "src" / "util.py").write_text(f"def helper(x):\n    return x + {idx}\n", encoding="utf-8")
+                g("add", ".")
+                g("commit", "-q", "-m", f"fix auth check {idx}" if idx % 2 else f"update util {idx}")
+            base_sha = g("rev-parse", "HEAD~1")
+
+            raw_impact = {
+                "outcome": "hits",
+                "total": 4,
+                "changedFiles": 1,
+                "missingFiles": 0,
+                "seeds": 2,
+                "frontier": [{"id": 99, "path": "src/deep.py"}],
+                "outsideScope": 3,
+                "outsideByDir": {"tests": 2, "scripts": 1},
+                "truncated": False,
+                "records": [
+                    {"path": str((repo / "src" / "auth.py").resolve()), "depth": 1, "relation": "calls", "kind": "Function"},
+                    {"path": "./src/auth.py", "depth": 1, "relation": "requests", "kind": "Route"},
+                    {"path": "src/auth.py", "depth": 2, "relation": "changes_with", "kind": "File"},
+                    {"path": "src/util.py", "depth": 3, "relation": "imports", "kind": "Module"},
+                ],
+            }
+
+            # 1) Direct library parser + non-overriding merge
+            parsed = parse_vorpal_impact(raw_impact, repo_root=repo)
+            self.assertEqual(parsed["file_features"]["src/auth.py"], {
+                "vorpal_impact_hits": 3,
+                "vorpal_impact_direct": 2,
+                "vorpal_impact_routes": 1,
+                "vorpal_impact_cochange": 1,
+                "vorpal_impact_min_depth": 1,
+            })
+            self.assertEqual(parsed["file_features"]["src/util.py"], {
+                "vorpal_impact_hits": 1,
+                "vorpal_impact_direct": 0,
+                "vorpal_impact_routes": 0,
+                "vorpal_impact_cochange": 0,
+                "vorpal_impact_min_depth": 3,
+            })
+            self.assertEqual(parsed["summary"]["total"], 4)
+            self.assertEqual(parsed["summary"]["changed_files"], 1)
+            self.assertEqual(parsed["summary"]["missing_files"], 0)
+            self.assertEqual(parsed["summary"]["seeds"], 2)
+            self.assertEqual(parsed["summary"]["frontier"], 1)
+            self.assertEqual(parsed["summary"]["outside_scope"], 3)
+            self.assertEqual(parsed["summary"]["outside_by_dir"], {"scripts": 1, "tests": 2})
+
+            merged = merge_vorpal_impact_features(
+                {"src/auth.py": {"vorpal_impact_hits": 99, "custom_flag": True}},
+                parsed,
+            )
+            self.assertEqual(merged["src/auth.py"]["vorpal_impact_hits"], 99)
+            self.assertTrue(merged["src/auth.py"]["custom_flag"])
+            self.assertEqual(merged["src/auth.py"]["vorpal_impact_direct"], 2)
+            self.assertEqual(merged["src/util.py"]["vorpal_impact_min_depth"], 3)
+
+            impact_file = tmp / "impact.json"
+            impact_file.write_text(json.dumps(raw_impact), encoding="utf-8")
+
+            # 2) --repo mode: zero regression when omitted, features + summary block when provided
+            no_imp = subprocess.run(
+                [sys.executable, "-B", str(BIN), "score", "--repo", str(repo), "--base", base_sha, "--head", "HEAD", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(no_imp.returncode, 0, no_imp.stderr)
+            no_imp_data = json.loads(no_imp.stdout)
+            self.assertNotIn("vorpal_impact", no_imp_data)
+
+            with_imp = subprocess.run(
+                [
+                    sys.executable, "-B", str(BIN), "score",
+                    "--repo", str(repo), "--base", base_sha, "--head", "HEAD",
+                    "--vorpal-impact", str(impact_file), "--json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(with_imp.returncode, 0, with_imp.stderr)
+            with_imp_data = json.loads(with_imp.stdout)
+            self.assertIn("vorpal_impact", with_imp_data)
+            self.assertEqual(with_imp_data["vorpal_impact"]["outside_scope"], 3)
+            self.assertEqual(with_imp_data["vorpal_impact"]["outside_by_dir"], {"scripts": 1, "tests": 2})
+            self.assertEqual(with_imp_data["vorpal_impact"]["impacted_files"], ["src/auth.py", "src/util.py"])
+            contribs = with_imp_data["gap_atoms"][0]["feature_contributions"]
+            for fk in ("vorpal_impact_hits", "vorpal_impact_direct", "vorpal_impact_routes", "vorpal_impact_cochange", "vorpal_impact_min_depth"):
+                self.assertIn(fk, contribs)
+
+            # 3) Direct candidate_atoms JSON mode: merges Vorpal features without overriding caller features
+            train = []
+            for i in range(40):
+                hot = (i % 2 == 0)
+                train.append({
+                    "atom_id": f"t{i}:src/auth.py" if hot else f"t{i}:src/util.py",
+                    "order": i,
+                    "commit": f"t{i}",
+                    "file": "src/auth.py" if hot else "src/util.py",
+                    "features": {"vorpal_impact_hits": 3 if hot else 0, "vorpal_impact_direct": 2 if hot else 0},
+                    "fault_within_horizon": hot,
+                })
+            direct_payload = {
+                "train_atoms": train,
+                "candidate_atoms": [
+                    {"atom_id": "c1:src/auth.py", "commit": "c1", "file": "src/auth.py", "features": {"lines_changed": 10}},
+                    {"atom_id": "c1:src/util.py", "commit": "c1", "file": "src/util.py", "features": {"vorpal_impact_hits": 0, "vorpal_impact_direct": 0}},
+                ],
+                "vectors": [
+                    {"name": "auth", "atoms": ["c1:src/auth.py"]},
+                    {"name": "util", "atoms": ["c1:src/util.py"]},
+                ],
+            }
+            direct_in = tmp / "direct.json"
+            direct_in.write_text(json.dumps(direct_payload), encoding="utf-8")
+            direct_res = subprocess.run(
+                [sys.executable, "-B", str(BIN), "score", str(direct_in), "--vorpal-impact", str(impact_file), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(direct_res.returncode, 0, direct_res.stderr)
+            direct_data = json.loads(direct_res.stdout)
+            self.assertEqual(direct_data["vorpal_impact"]["total"], 4)
+            by_vec = {v["name"]: v for v in direct_data["vectors"]}
+            # auth received vorpal_impact_hits=3, vorpal_impact_direct=2; util kept caller's vorpal_impact_hits=0 override!
+            self.assertGreater(by_vec["auth"]["risk"], by_vec["util"]["risk"])
+
+            # 4) Invalid JSON / bad impact schema fails closed with exit 2
+            bad_json = tmp / "bad.json"
+            bad_json.write_text("{broken", encoding="utf-8")
+            missing_recs = tmp / "no-records.json"
+            missing_recs.write_text(json.dumps({"total": 0}), encoding="utf-8")
+            for bad_path in (bad_json, missing_recs, tmp / "nonexistent.json"):
+                res_bad = subprocess.run(
+                    [sys.executable, "-B", str(BIN), "score", str(direct_in), "--vorpal-impact", str(bad_path), "--json"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res_bad.returncode, 2, f"expected exit 2 for {bad_path}")
+
+    def test_parse_vorpal_impact_mcp_base_prefix_and_outside_scope_by_dir(self):
+        mcp_payload = {
+            "outcome": "hits",
+            "base": "/repo/src/auth/",
+            "total": 2,
+            "outsideScope": 4,
+            "outsideScopeByDir": {"billing": 4},
+            "outsideByDir": {"legacy_ignored": 99},
+            "records": [
+                {"path": "login.py", "depth": 1, "relation": "calls", "kind": "Function"},
+                {"path": "./login.py", "depth": 2, "relation": "changes_with", "kind": "File"},
+                {"path": "/repo/src/shared.py", "depth": 1, "relation": "imports", "kind": "Module"},
+            ],
+        }
+        parsed = parse_vorpal_impact(mcp_payload, repo_root=Path("/repo"))
+        self.assertEqual(parsed["file_features"]["src/auth/login.py"], {
+            "vorpal_impact_hits": 2,
+            "vorpal_impact_direct": 1,
+            "vorpal_impact_routes": 0,
+            "vorpal_impact_cochange": 1,
+            "vorpal_impact_min_depth": 1,
+        })
+        self.assertEqual(parsed["file_features"]["src/shared.py"], {
+            "vorpal_impact_hits": 1,
+            "vorpal_impact_direct": 1,
+            "vorpal_impact_routes": 0,
+            "vorpal_impact_cochange": 0,
+            "vorpal_impact_min_depth": 1,
+        })
+        self.assertEqual(parsed["summary"]["outside_by_dir"], {"billing": 4})
+
+        # Fallback to legacy outsideByDir when outsideScopeByDir is absent
+        legacy = parse_vorpal_impact(
+            {"base": "src/auth/", "outsideByDir": {"ops": 2}, "records": [{"path": "login.py", "depth": 1}]},
+            repo_root=Path("/repo"),
+        )
+        self.assertIn("src/auth/login.py", legacy["file_features"])
+        self.assertEqual(legacy["summary"]["outside_by_dir"], {"ops": 2})
 
 
 if __name__ == "__main__":

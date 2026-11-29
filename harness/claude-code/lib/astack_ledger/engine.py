@@ -171,6 +171,51 @@ def load_outcomes_file(path: str) -> list[dict[str, Any]]:
     return parsed if isinstance(parsed, list) else [parsed]
 
 
+def load_approved_pool_from_settings(settings_path: str, role: str) -> list[dict[str, Any]] | None:
+    """Load the user's setup-approved model pool for reviewer, worker, or researcher from settings.json."""
+    path = Path(settings_path).expanduser()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValidationError(f"failed to read settings {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValidationError(f"settings file {path} must be a JSON object")
+    roles = data.get("roles") if isinstance(data.get("roles"), dict) else {}
+    if role == "reviewer" and "reviewer" in roles:
+        raise ValidationError(f"{path} uses retired roles.reviewer; migrate to reviewer_pool via /astack:setup")
+    pool_key = f"{role}_pool"
+    if isinstance(data.get(pool_key), list):
+        return [item for item in data[pool_key] if isinstance(item, dict)]
+    if role != "reviewer" and isinstance(roles.get(role), dict):
+        return [roles[role]]
+    return None
+
+
+def enforce_settings_pool(payload: dict[str, Any], settings_path: str, role: str) -> None:
+    """Ensure a ledger payload's pool strictly respects the user's choices from /astack:setup."""
+    approved = load_approved_pool_from_settings(settings_path, role)
+    if approved is None:
+        return
+    pool_key = f"{role}_pool"
+    if payload.get(pool_key) is None:
+        payload[pool_key] = approved
+        return
+    raw_pool = payload.get(pool_key)
+    if not isinstance(raw_pool, list):
+        raise ValidationError(f"{pool_key} must be a list")
+    approved_keys = {
+        (str(e.get("provider") or "").strip().lower(), str(e.get("model") or "").strip())
+        for e in approved
+    }
+    for idx, entry in enumerate(raw_pool):
+        ms = _parse_model(entry, f"{pool_key}[{idx}]")
+        if (ms.provider.lower(), ms.model) not in approved_keys:
+            raise ValidationError(
+                f"{pool_key}[{idx}] model {ms.label} is not approved in {settings_path}; "
+                "models in all pools must respect the user's choices set during setup"
+            )
+
+
 def _read_receipt_json(path: Path) -> list[dict[str, Any]]:
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
@@ -208,19 +253,42 @@ def load_dispatch_receipts(paths: list[str]) -> list[dict[str, Any]]:
 
 
 _BLOCKED_NOTE_MARKERS = (
-    "content_filter",
-    "content filter",
-    "usage policy",
-    "usage policies",
-    "safety policy",
-    "safety filter",
+    "flagged for possible cybersecurity risk",
     "invalid_prompt",
-    "potentially violating",
-    "violates our",
-    "moderation",
-    "policy",
-    "blocked",
+    "violating our usage policy",
+    "violates our usage policy",
+    "violating our usage policies",
+    "violates our usage policies",
+    "violate anthropic's usage policy",
+    "violates anthropic's usage policy",
+    "content_filter",
+    "content_management_policy",
+    "responsibleaipolicyviolation",
+    "output blocked by content filtering",
+    "blocked by content filtering",
+    '"stop_reason": "refusal"',
+    "stop_reason: refusal",
+    "prohibited_content",
+    "block_reason: safety",
+    "block_reason: prohibited_content",
+    "block_reason: blocklist",
+    '"blockreason": "safety"',
+    '"blockreason": "prohibited_content"',
+    '"blockreason": "blocklist"',
+    "blockreason.safety",
+    "blockreason.prohibited_content",
+    "blockreason.blocklist",
+    "harm_category_",
+    "blocked by safety settings",
+    "blocked by safety filters",
+    "guardrail_intervened",
+    "denied by guardrail",
 )
+
+
+def _is_blocked_text(text: str) -> bool:
+    low = text.lower()
+    return any(tok in low for tok in _BLOCKED_NOTE_MARKERS)
 
 
 def _receipt_failure_status(rec: dict[str, Any]) -> tuple[str, str] | None:
@@ -232,8 +300,7 @@ def _receipt_failure_status(rec: dict[str, Any]) -> tuple[str, str] | None:
         return None
     if timed_out or state == "timed_out":
         return "timed_out", note or "dispatch_timed_out"
-    low = f"{state} {note}".lower()
-    if state == "blocked" or any(tok in low for tok in _BLOCKED_NOTE_MARKERS):
+    if state == "blocked" or _is_blocked_text(note):
         return "blocked", note or "dispatch_blocked"
     if state in ("failed", "killed", "unreachable") or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0):
         return ("unreachable" if state == "unreachable" else "failed"), note or f"dispatch_{state or f'exit_{exit_code}'}"
@@ -242,17 +309,25 @@ def _receipt_failure_status(rec: dict[str, Any]) -> tuple[str, str] | None:
 
 def _promote_blocked_models(
     cfg: dict[str, Any],
+    revs_by_vec: dict[str, list[dict[str, Any]]],
     failed_by_vec: dict[str, list[dict[str, Any]]],
 ) -> None:
-    """Treat blocked/unreachable model failures (e.g. content filters) as globally unreachable across all vectors."""
-    blocked = [
-        f for entries in failed_by_vec.values() for f in entries
-        if f["status"] in ("blocked", "unreachable") and f["model"].key not in cfg["unreachable"]
-    ]
-    if not blocked:
-        return
-    for f in blocked:
-        cfg["unreachable"].setdefault(f["model"].key, f"{f['status']}: {f['reason']}")
+    """Promote blocked/unreachable failures (and cross-vector 0-completion failures) to globally unreachable."""
+    completed_keys = {r["model"].key for runs in revs_by_vec.values() for r in runs}
+    fail_vecs_by_key: dict[tuple[str, str], set[str]] = {}
+    fail_sample_by_key: dict[tuple[str, str], str] = {}
+    flat = ((vname, f) for vname, entries in failed_by_vec.items() for f in entries)
+    for vname, f in flat:
+        mk = f["model"].key
+        if f["status"] in ("blocked", "unreachable"):
+            cfg["unreachable"].setdefault(mk, f"{f['status']}: {f['reason']}")
+            continue
+        if f["status"] == "failed" and mk not in completed_keys:
+            fail_vecs_by_key.setdefault(mk, set()).add(vname)
+            fail_sample_by_key.setdefault(mk, f["reason"])
+    for mk, vset in fail_vecs_by_key.items():
+        if len(vset) >= 2 and mk not in cfg["unreachable"]:
+            cfg["unreachable"][mk] = f"blocked: failed across {len(vset)} vectors with 0 completions ({fail_sample_by_key[mk]})"
     cfg["reachable_pool"] = [m for m in cfg["pool"] if m.key not in cfg["unreachable"]]
 
 
@@ -297,7 +372,10 @@ def _merge_receipt_failures(
             continue
         status, reason = fail_info
         bm = str(rec.get("brief_mode") or "").strip()
-        failed_by_vec[vname].append({"model": pool_by_key[key], "status": status, "reason": reason, "brief_mode": bm})
+        raw_rm = str(rec.get("review_mode") or "blind").strip().lower()
+        rm = raw_rm if raw_rm in _VALID_REVIEW_MODES else "blind"
+        ckpt = str(rec.get("checkpoint_file") or "").strip() or None
+        failed_by_vec[vname].append({"model": pool_by_key[key], "status": status, "reason": reason, "brief_mode": bm, "review_mode": rm, "checkpoint_file": ckpt})
 
 
 def _joint_per_bug_calibration(
@@ -327,6 +405,91 @@ def _joint_per_bug_calibration(
     }
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _atom_commit_key(atom_id: str) -> str:
+    return atom_id.split(":", 1)[0] if ":" in atom_id else atom_id
+
+
+def _atom_file_part(atom_id: str) -> str | None:
+    return atom_id.split(":", 1)[1] if ":" in atom_id else None
+
+
+def _group_atoms_to_commits(atom_masses: dict[str, float]) -> dict[str, float]:
+    grouped: dict[str, float] = {}
+    for aid, m in atom_masses.items():
+        cid = _atom_commit_key(aid)
+        grouped[cid] = grouped.get(cid, 0.0) + m
+    return grouped
+
+
+def _norm_rel_path(path: str) -> str:
+    p = path.strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _is_hex_prefix(tok: str) -> bool:
+    return len(tok) >= 4 and all(ch in _HEX_CHARS for ch in tok)
+
+
+def _commit_matches(tok: str, commit_part: str) -> bool:
+    return commit_part == tok or (_is_hex_prefix(tok) and commit_part.lower().startswith(tok.lower()))
+
+
+def _match_one_audited_atom(tok: str, atom_masses: dict[str, float], ctx: str, vname: str) -> list[str]:
+    if tok in atom_masses:
+        return [tok]
+    if ":" in tok:
+        c_tok, f_tok = tok.split(":", 1)
+        f_norm = _norm_rel_path(f_tok)
+        hits = [
+            a for a in atom_masses
+            if _atom_file_part(a) is not None
+            and _norm_rel_path(_atom_file_part(a) or "") == f_norm
+            and _commit_matches(c_tok.strip(), _atom_commit_key(a))
+        ]
+        commits = {_atom_commit_key(a) for a in hits}
+        if len(commits) > 1:
+            raise ValidationError(f"{ctx}.audited_atoms entry {tok!r} is ambiguous across commits in vector {vname!r}")
+        if hits:
+            return hits
+        sample = ", ".join(sorted(atom_masses)[:4]) or "(none)"
+        raise ValidationError(
+            f"{ctx}.audited_atoms entry {tok!r} matches no atom of vector {vname!r} "
+            f"(valid atoms include: {sample}; pass atom_masses from 'astack-review-ledger score' for commit:file matching)"
+        )
+    tok_path = _norm_rel_path(tok)
+    file_hits = [
+        a for a in atom_masses
+        if _atom_file_part(a) is not None and _norm_rel_path(_atom_file_part(a) or "") == tok_path
+    ]
+    if file_hits:
+        return file_hits
+    commit_hits = [a for a in atom_masses if _commit_matches(tok, _atom_commit_key(a))]
+    commits = {_atom_commit_key(a) for a in commit_hits}
+    if len(commits) > 1:
+        raise ValidationError(f"{ctx}.audited_atoms entry {tok!r} is an ambiguous commit prefix in vector {vname!r}")
+    if commit_hits:
+        return commit_hits
+    sample = ", ".join(sorted(atom_masses)[:4]) or "(none)"
+    raise ValidationError(
+        f"{ctx}.audited_atoms entry {tok!r} matches no atom of vector {vname!r} "
+        f"(valid atoms include: {sample}; pass atom_masses from 'astack-review-ledger score' to match file paths or commit:file IDs)"
+    )
+
+
+def _resolve_audited_atoms(raw_atoms: list[str] | None, atom_masses: dict[str, float], ctx: str, vname: str) -> list[str] | None:
+    if raw_atoms is None:
+        return None
+    resolved: set[str] = set()
+    for tok in raw_atoms:
+        resolved.update(_match_one_audited_atom(tok, atom_masses, ctx, vname))
+    return sorted(resolved)
+
+
 def _parse_commit_masses(raw: Any, vec_name: str, fallback_mass: float) -> dict[str, float]:
     if raw is None:
         return {vec_name: fallback_mass} if fallback_mass > 0.0 else {}
@@ -337,6 +500,27 @@ def _parse_commit_masses(raw: Any, vec_name: str, fallback_mass: float) -> dict[
         pairs = [(f"{vec_name}#c{idx}", _parse_nonneg_float(m, f"vectors[{vec_name}].commit_masses[{idx}]")) for idx, m in enumerate(raw)]
         return {cid: m for cid, m in pairs if m is not None and m > 0.0}
     raise ValidationError(f"vectors[{vec_name}].commit_masses must be an object mapping commit_id -> mass")
+
+
+def _parse_atom_and_commit_masses(vr: dict[str, Any], vec_name: str, fallback_mass: float) -> tuple[dict[str, float], dict[str, float]]:
+    raw_am = vr.get("atom_masses")
+    if raw_am is None:
+        cm = _parse_commit_masses(vr.get("commit_masses"), vec_name, fallback_mass)
+        return dict(cm), cm
+    if not isinstance(raw_am, dict):
+        raise ValidationError(f"vectors[{vec_name}].atom_masses must be an object mapping atom_id -> mass")
+    pairs = [(str(aid).strip(), _parse_nonneg_float(m, f"vectors[{vec_name}].atom_masses[{aid!r}]")) for aid, m in raw_am.items()]
+    if any(not aid for aid, _ in pairs):
+        raise ValidationError(f"vectors[{vec_name}].atom_masses keys must be non-empty strings")
+    am = {aid: m for aid, m in pairs if m is not None and m > 0.0}
+    derived_cm = _group_atoms_to_commits(am)
+    if vr.get("commit_masses") is not None:
+        explicit_cm = _parse_commit_masses(vr.get("commit_masses"), vec_name, fallback_mass)
+        if set(explicit_cm) != set(derived_cm):
+            raise ValidationError(f"vectors[{vec_name}].atom_masses commits do not match commit_masses")
+        if any(abs(explicit_cm[c] - derived_cm[c]) > 1e-3 * max(1.0, explicit_cm[c]) for c in explicit_cm):
+            raise ValidationError(f"vectors[{vec_name}].atom_masses totals disagree with commit_masses")
+    return am, derived_cm
 
 
 def _parse_catch_table_cfg(raw_ct: Any, pool_size: int) -> dict[str, Any]:
@@ -435,7 +619,7 @@ def _parse_one_vector(vr: Any, idx: int, default_phi: float, seams_by_name: dict
         raise ValidationError(f"vectors[{vname}].target must be one of {VALID_RISK_TARGETS}")
     raw_mass = _parse_nonneg_float(vr.get("mass"), f"vectors[{vname}].mass")
     base_mass = raw_mass if raw_mass is not None else invert_risk_to_mass(risk_f, phi_f)
-    cm = _parse_commit_masses(vr.get("commit_masses"), vname, base_mass)
+    am, cm = _parse_atom_and_commit_masses(vr, vname, base_mass)
     eff_mass = sum(cm.values()) if cm else base_mass
     gap_mass = _parse_nonneg_float(vr.get("gap_mass"), f"vectors[{vname}].gap_mass") or 0.0
     exp_raw = vr.get("exposure")
@@ -447,16 +631,34 @@ def _parse_one_vector(vr: Any, idx: int, default_phi: float, seams_by_name: dict
     raw_known = vr.get("known_blockers") or []
     if not isinstance(raw_known, list) or not all(isinstance(x, str) and x.strip() for x in raw_known):
         raise ValidationError(f"vectors[{vname}].known_blockers must be a list of non-empty bug IDs")
+    raw_split = vr.get("split_into") or []
+    if not isinstance(raw_split, list) or not all(isinstance(x, str) and x.strip() for x in raw_split):
+        raise ValidationError(f"vectors[{vname}].split_into must be a list of non-empty child vector names")
+    raw_oracle = vr.get("oracle_checked", False)
+    if not isinstance(raw_oracle, bool):
+        raise ValidationError(f"vectors[{vname}].oracle_checked must be a boolean")
+    raw_stateful = vr.get("stateful_seam", False)
+    if not isinstance(raw_stateful, bool):
+        raise ValidationError(f"vectors[{vname}].stateful_seam must be a boolean")
     return {
         "name": vname, "risk": risk_f, "phi": phi_f, "mass": eff_mass, "gap_mass": gap_mass,
-        "alloc_weight": alloc_w, "commit_masses": cm, "target": str(tgt) if tgt is not None else None,
+        "alloc_weight": alloc_w, "atom_masses": am, "commit_masses": cm, "target": str(tgt) if tgt is not None else None,
         "finder_checks": vr.get("finder_checks") if isinstance(vr.get("finder_checks"), dict) else None,
         "kind_scope_upper_bound": bool(vr.get("kind_scope_upper_bound", False)),
         "seams": linked_seams, "known_blockers": sorted({x.strip() for x in raw_known}),
+        "split_into": [x.strip() for x in raw_split], "oracle_checked": raw_oracle, "stateful_seam": raw_stateful,
     }
 
 
 _FAILED_REVIEW_STATUSES = frozenset({"failed", "blocked", "timed_out", "unreachable"})
+_VALID_REVIEW_MODES = frozenset({"blind", "discovery"})
+_SPLITTABLE_REASONS = frozenset({
+    "pool_exhausted_with_open_singletons",
+    "unaudited_atoms_pool_exhausted",
+    "branch_hazard_pool_exhausted",
+    "remaining_pool_models_unreachable",
+    "gap_brief_unrun_pool_exhausted",
+})
 
 
 def _parse_failed_entry(
@@ -477,13 +679,28 @@ def _parse_failed_entry(
     if status not in _FAILED_REVIEW_STATUSES:
         raise ValidationError(f"{ctx}.status must be one of {sorted(_FAILED_REVIEW_STATUSES)}")
     reason = str(raw.get("reason") or status).strip()
+    if status == "failed" and _is_blocked_text(reason):
+        status = "blocked"
     bm = str(raw.get("brief_mode") or "").strip()
-    failed_by_vec[vname].append({"model": ms, "status": status, "reason": reason, "brief_mode": bm})
+    rm = str(raw.get("review_mode") or "blind").strip().lower()
+    if rm not in _VALID_REVIEW_MODES:
+        raise ValidationError(f"{ctx}.review_mode must be one of {sorted(_VALID_REVIEW_MODES)}")
+    ckpt = str(raw.get("checkpoint_file") or "").strip() or None
+    failed_by_vec[vname].append({"model": ms, "status": status, "reason": reason, "brief_mode": bm, "review_mode": rm, "checkpoint_file": ckpt})
+
+
+def _parse_optional_str_list(raw: Any, ctx: str) -> list[str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ValidationError(f"{ctx} must be a list of non-empty strings")
+    return sorted({x.strip() for x in raw})
 
 
 def _parse_one_review_entry(
     rr: Any,
     idx: int,
+    vecs_by_name: dict[str, dict[str, Any]],
     revs_by_vec: dict[str, list[dict[str, Any]]],
     failed_by_vec: dict[str, list[dict[str, Any]]],
     pool_by_key: dict[tuple[str, str], ModelSpec],
@@ -506,14 +723,79 @@ def _parse_one_review_entry(
     if not isinstance(ver, list) or not all(isinstance(x, str) and x.strip() for x in ver):
         raise ValidationError(f"reviews[{idx}].verified must be a list of non-empty bug IDs")
     bm = str(rr.get("brief_mode") or "").strip()
-    revs_by_vec[vname].append({"model": ms, "verified": sorted({x.strip() for x in ver}), "dropped": int(rr.get("dropped", 0) or 0), "brief_mode": bm})
+    rm = str(rr.get("review_mode") or "blind").strip().lower()
+    if rm not in _VALID_REVIEW_MODES:
+        raise ValidationError(f"reviews[{idx}].review_mode must be one of {sorted(_VALID_REVIEW_MODES)}")
+    raw_audited = _parse_optional_str_list(rr.get("audited_atoms"), f"reviews[{idx}].audited_atoms")
+    audited = _resolve_audited_atoms(raw_audited, vecs_by_name[vname]["atom_masses"], f"reviews[{idx}]", vname)
+    excluded = _parse_optional_str_list(rr.get("excluded_blockers"), f"reviews[{idx}].excluded_blockers") or []
+    revs_by_vec[vname].append({
+        "model": ms, "verified": sorted({x.strip() for x in ver}),
+        "dropped": int(rr.get("dropped", 0) or 0), "brief_mode": bm,
+        "review_mode": rm, "audited_atoms": audited, "excluded_blockers": excluded,
+    })
+
+
+def _validate_one_split(
+    parent: dict[str, Any],
+    vecs_by_name: dict[str, dict[str, Any]],
+    parent_by_child: dict[str, str],
+) -> None:
+    pname = parent["name"]
+    children = parent["split_into"]
+    if len(children) < 2 or len(set(children)) != len(children):
+        raise ValidationError(f"vectors[{pname}].split_into must name at least 2 distinct child vectors")
+    parent_atoms = set(parent["atom_masses"])
+    seen_child_atoms: set[str] = set()
+    for cname in children:
+        if cname == pname or cname not in vecs_by_name:
+            raise ValidationError(f"vectors[{pname}].split_into references unknown or self vector {cname!r}")
+        if cname in parent_by_child:
+            raise ValidationError(f"vector {cname!r} is claimed by multiple split parents")
+        child_atoms = set(vecs_by_name[cname]["atom_masses"])
+        if not child_atoms:
+            raise ValidationError(f"split child {cname!r} of {pname!r} must contain at least 1 atom")
+        if len(child_atoms) >= len(parent_atoms):
+            raise ValidationError(f"split child {cname!r} must strictly shrink parent {pname!r}'s atom count ({len(child_atoms)} >= {len(parent_atoms)})")
+        extra = child_atoms - parent_atoms
+        if extra:
+            raise ValidationError(f"split child {cname!r} includes atom {sorted(extra)[0]!r} not in parent {pname!r}")
+        if seen_child_atoms & child_atoms:
+            overlap = sorted(seen_child_atoms & child_atoms)[0]
+            raise ValidationError(f"split children of {pname!r} have overlapping atom {overlap!r}")
+        seen_child_atoms.update(child_atoms)
+        parent_by_child[cname] = pname
+    missing = parent_atoms - seen_child_atoms
+    if missing:
+        raise ValidationError(f"split children of {pname!r} drop {len(missing)} parent atom(s), e.g. {sorted(missing)[0]!r}")
+
+
+def _assert_acyclic_split(start: str, parent_by_child: dict[str, str]) -> None:
+    cur: str | None = start
+    visited: set[str] = set()
+    while cur in parent_by_child:
+        if cur in visited:
+            raise ValidationError(f"cycle detected in split_into lineage involving {cur!r}")
+        visited.add(cur)
+        cur = parent_by_child[cur]
+
+
+def _validate_split_lineage(vectors: list[dict[str, Any]]) -> dict[str, str]:
+    vecs_by_name = {v["name"]: v for v in vectors}
+    parent_by_child: dict[str, str] = {}
+    for v in vectors:
+        if v["split_into"]:
+            _validate_one_split(v, vecs_by_name, parent_by_child)
+    for cname in parent_by_child:
+        _assert_acyclic_split(cname, parent_by_child)
+    return parent_by_child
 
 
 def _parse_vectors_and_reviews(
     payload: dict[str, Any],
     pool_by_key: dict[tuple[str, str], ModelSpec],
     seams_by_name: dict[str, dict[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], dict[str, str]]:
     raw_vecs = payload.get("vectors")
     if not isinstance(raw_vecs, list):
         raise ValidationError("vectors must be a list")
@@ -521,6 +803,8 @@ def _parse_vectors_and_reviews(
     vectors = [_parse_one_vector(vr, idx, default_phi, seams_by_name) for idx, vr in enumerate(raw_vecs)]
     if len({v["name"] for v in vectors}) != len(vectors):
         raise ValidationError("duplicate vector name in vectors")
+    parent_by_child = _validate_split_lineage(vectors)
+    vecs_by_name = {v["name"]: v for v in vectors}
 
     for idx, eq in enumerate(payload.get("equivalence_checks") or []):
         if not isinstance(eq, dict):
@@ -539,10 +823,10 @@ def _parse_vectors_and_reviews(
     revs_by_vec: dict[str, list[dict[str, Any]]] = {v["name"]: [] for v in vectors}
     failed_by_vec: dict[str, list[dict[str, Any]]] = {v["name"]: [] for v in vectors}
     for idx, rr in enumerate(raw_revs):
-        _parse_one_review_entry(rr, idx, revs_by_vec, failed_by_vec, pool_by_key)
+        _parse_one_review_entry(rr, idx, vecs_by_name, revs_by_vec, failed_by_vec, pool_by_key)
     for idx, fr in enumerate(raw_failed):
         _parse_failed_entry(fr, f"failed_reviews[{idx}]", failed_by_vec, pool_by_key)
-    return vectors, revs_by_vec, failed_by_vec
+    return vectors, revs_by_vec, failed_by_vec, parent_by_child
 
 
 def _expert_share_for_outcome(vec: dict[str, Any], expert: str, n_vecs: int) -> float:
@@ -748,24 +1032,73 @@ def _compute_wave_slot_budget(
     return min(ceiling, risk_demand), explicit_cap, capped_by_risk
 
 
-def _inline_wave_outcome(risky_all: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build inline outcome from reviewer- or lead/seam-proven blockers so gap weights adapt immediately."""
-    if not any(vs["all_bugs"] or vs["seam_failed"] for vs in risky_all):
+def _split_leaves(vname: str, vec_state_by_name: dict[str, dict[str, Any]]) -> list[str]:
+    children = vec_state_by_name[vname]["spec"]["split_into"]
+    if not children:
+        return [vname]
+    return [leaf for c in children for leaf in _split_leaves(c, vec_state_by_name)]
+
+
+def _split_subtree(vname: str, vec_state_by_name: dict[str, dict[str, Any]]) -> list[str]:
+    children = vec_state_by_name[vname]["spec"]["split_into"]
+    return [vname, *[node for c in children for node in _split_subtree(c, vec_state_by_name)]]
+
+
+def _subtree_effective_k(root_name: str, subtree_names: list[str], vec_state_by_name: dict[str, dict[str, Any]]) -> int:
+    ams = vec_state_by_name[root_name]["spec"]["atom_masses"]
+    any_rev = any(vec_state_by_name[sn]["distinct_runs"] for sn in subtree_names)
+    tot_m = sum(ams.values())
+    if not any_rev or tot_m <= 0.0:
+        return sum(len(vec_state_by_name[sn]["distinct_runs"]) for sn in subtree_names)
+    weighted_k = sum(
+        m_a * sum(vec_state_by_name[sn]["k_by_atom"].get(aid, 0) for sn in subtree_names)
+        for aid, m_a in ams.items()
+    )
+    return max(1, int(round(weighted_k / tot_m)))
+
+
+def _inline_wave_outcome(
+    vec_state: list[dict[str, Any]],
+    vec_state_by_name: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build inline outcome from reviewer- or lead/seam-proven blockers (rolling up split trees cleanly)."""
+    risky_roots = [
+        vs for vs in vec_state
+        if vs["parent_vector"] is None and vs["spec"]["risk"] > 0.0 and not vs["seam_backed"]
+    ]
+    if not risky_roots:
         return []
-    tot_h = sum(vs["spec"]["alloc_weight"] for vs in risky_all)
-    tot_g = sum(vs["spec"]["gap_mass"] for vs in risky_all)
-    n_all = float(max(1, len(risky_all)))
+    entries: list[dict[str, Any]] = []
+    for root in risky_roots:
+        rname = root["spec"]["name"]
+        leaves = [vec_state_by_name[ln] for ln in _split_leaves(rname, vec_state_by_name)]
+        subtree = _split_subtree(rname, vec_state_by_name)
+        bugs = {b for sn in subtree for b in vec_state_by_name[sn]["all_bugs"]}
+        seam_fail = any(vec_state_by_name[sn]["seam_failed"] for sn in subtree)
+        has_ext = any(vec_state_by_name[sn]["has_external_proof"] for sn in subtree)
+        entries.append({
+            "name": rname,
+            "alloc_w": sum(lv["spec"]["alloc_weight"] for lv in leaves),
+            "gap_m": sum(lv["spec"]["gap_mass"] for lv in leaves),
+            "reviewers_completed": max(_subtree_effective_k(rname, subtree, vec_state_by_name), 1 if has_ext else 0),
+            "observed_blockers": max(len(bugs), 1 if seam_fail else 0),
+        })
+    if not any(e["observed_blockers"] > 0 for e in entries):
+        return []
+    tot_h = sum(e["alloc_w"] for e in entries)
+    tot_g = sum(e["gap_m"] for e in entries)
+    n_all = float(max(1, len(entries)))
     return [{
         "review_id": "inline_current_wave",
         "vectors": [
             {
-                "name": vs["spec"]["name"],
-                "hist_share": (vs["spec"]["alloc_weight"] / tot_h) if tot_h > 0.0 else (1.0 / n_all),
-                "gap_share": (vs["spec"]["gap_mass"] / tot_g) if tot_g > 0.0 else (1.0 / n_all),
-                "reviewers_completed": max(len(vs["distinct_runs"]), 1 if vs["has_external_proof"] else 0),
-                "observed_blockers": max(len(vs["all_bugs"]), 1 if vs["seam_failed"] else 0),
+                "name": e["name"],
+                "hist_share": (e["alloc_w"] / tot_h) if tot_h > 0.0 else (1.0 / n_all),
+                "gap_share": (e["gap_m"] / tot_g) if tot_g > 0.0 else (1.0 / n_all),
+                "reviewers_completed": e["reviewers_completed"],
+                "observed_blockers": e["observed_blockers"],
             }
-            for vs in risky_all
+            for e in entries
         ],
     }]
 
@@ -779,9 +1112,21 @@ def _compute_budget_recharge(
     """Evidence-driven capacity recharge for verified blockers or failed/blocked model transfers."""
     if rem_budget is None:
         return {"recharged_slots": 0, "recharged_minutes": 0.0, "effective_budget_minutes": None, "effective_remaining_budget": None, "recharge_reason": "none", "recharge_capped_by_max_budget": False}
+    blocker_reasons = (
+        "branch_empirical_hazard_above_one_bug",
+        "parent_blockers_need_split_review",
+        "second_discovery_model_required",
+        "discovery_models_finding_new_bugs",
+    )
     blocker_driven = [
         vo for vo in vec_outputs
-        if (vo["observed_blockers"] > 0 or vo["seam_failed"]) and vo["action"] == "continue"
+        if (
+            vo["observed_blockers"] > 0
+            or vo["seam_failed"]
+            or vo["reason"] in blocker_reasons
+            or (vo["reason"] == "unaudited_atoms_remaining" and vo.get("branch_hazard_held", False))
+        )
+        and vo["action"] == "continue"
     ]
     transfer_driven = [
         vo for vo in vec_outputs
@@ -804,11 +1149,12 @@ def _compute_budget_recharge(
         }
     max_extra = shortfall
     capped = False
+    base_total = max(cfg["budget_minutes"], cfg["elapsed_minutes"])
     if cfg["max_budget_minutes"] is not None:
-        headroom = max(0.0, cfg["max_budget_minutes"] - cfg["budget_minutes"])
+        headroom = max(0.0, cfg["max_budget_minutes"] - base_total)
         capped = shortfall > headroom + _SQRT_EPS
         max_extra = min(shortfall, headroom)
-    eff_total = cfg["budget_minutes"] + max_extra
+    eff_total = base_total + max_extra
     eff_rem = rem_budget + max_extra
     recharged_slots = int((max_extra + _SQRT_EPS * max(1.0, unit_cost)) // unit_cost) if max_extra > _SQRT_EPS else 0
     active_reason = "active_blockers_unsaturated" if blocker_driven else "model_failure_transfer"
@@ -836,6 +1182,7 @@ def _enforce_hard_max_budget(
                 0 if (vo["observed_blockers"] > 0 and not (vo["estimate"] or {}).get("informative", True)) else 1,
                 -float((vo["estimate"] or {}).get("estimated_unfound") or 0.0),
                 -vo["observed_blockers"],
+                -float(vo.get("branch_expected_unfound") or 0.0),
                 -vo["share"],
                 vo["name"],
             ),
@@ -875,11 +1222,11 @@ def _enforce_hard_max_budget(
 
 
 def _is_vector_open_for_wave(vs: dict[str, Any], cfg: dict[str, Any], catch_rates: dict[tuple[str, str], CatchRate]) -> bool:
-    """Return True if a positive-risk non-seam vector still needs reviewer allocation in this wave."""
-    if vs["spec"]["risk"] <= 0.0 or vs["seam_backed"]:
+    """Return True if a positive-risk non-seam active vector still needs reviewer allocation in this wave."""
+    if vs["spec"]["risk"] <= 0.0 or vs["seam_backed"] or vs["is_split_parent"]:
         return False
     k, d_cnt = len(vs["distinct_runs"]), len(vs["all_bugs"])
-    if k < 2 or d_cnt > 0 or vs["seam_failed"] or vs["failed_gap"] or cfg["target_val"] is not None:
+    if k < 2 or d_cnt > 0 or vs["seam_failed"] or vs["failed_gap"] or vs["has_unaudited_atoms"] or cfg["target_val"] is not None:
         return True
     if cfg["unreachable"] and vs["explicit_standard_only"] and not vs["prior_gap"]:
         return True
@@ -889,30 +1236,33 @@ def _is_vector_open_for_wave(vs: dict[str, Any], cfg: dict[str, Any], catch_rate
 
 def _allocate_wave_extra(
     vec_state: list[dict[str, Any]],
+    vec_state_by_name: dict[str, dict[str, Any]],
     cfg: dict[str, Any],
     outcomes: list[dict[str, Any]],
     catch_rates: dict[tuple[str, str], CatchRate],
-) -> tuple[dict[str, int], dict[str, bool], dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, int], dict[str, bool], dict[str, float], dict[str, Any], dict[str, Any]]:
     """Pure greedy, level-invariant Wave-1 allocation scaled by risk concentration (never capped at 2)."""
     reachable_pool, catch_table = cfg["reachable_pool"], cfg["catch_table"]
     counts = {vs["spec"]["name"]: len(vs["distinct_runs"]) for vs in vec_state}
     extra = {vs["spec"]["name"]: 0 for vs in vec_state}
     gap_driven = {vs["spec"]["name"]: False for vs in vec_state}
-    risky_all = [vs for vs in vec_state if vs["spec"]["risk"] > 0.0 and not vs["seam_backed"]]
+    eff_all = {vs["spec"]["name"]: 0.0 for vs in vec_state}
+    risky_all = [vs for vs in vec_state if vs["spec"]["risk"] > 0.0 and not vs["seam_backed"] and not vs["is_split_parent"]]
     risky_open = [vs for vs in risky_all if _is_vector_open_for_wave(vs, cfg, catch_rates)]
     has_gap = any(vs["spec"]["gap_mass"] > 0.0 for vs in risky_all)
     experts: tuple[str, ...] = ("hist", "gap", "unif") if has_gap else ("hist", "unif")
-    all_outcomes = [*outcomes, *_inline_wave_outcome(risky_all)]
+    all_outcomes = [*outcomes, *_inline_wave_outcome(vec_state, vec_state_by_name)]
     expert_info = _fit_expert_weights(all_outcomes, experts, catch_table)
     if risky_all:
-        _, all_gap_driven = _effective_vector_shares(risky_all, expert_info["_raw_weights"])
+        all_eff, all_gap_driven = _effective_vector_shares(risky_all, expert_info["_raw_weights"])
+        eff_all.update(all_eff)
         gap_driven.update(all_gap_driven)
     meta: dict[str, Any] = {
         "risky_open": risky_open, "explicit_wave_cap": False, "all_saturated": False,
         "capped_by_risk_demand": False, "risk_scaled_wave_slots": 0, "risk_concentration": 0.0, "slots_left": 0,
     }
     if not risky_open or not reachable_pool:
-        return extra, gap_driven, expert_info, meta
+        return extra, gap_driven, eff_all, expert_info, meta
 
     eff_shares, _ = _effective_vector_shares(risky_open, expert_info["_raw_weights"])
     avail_by_vec = {
@@ -949,7 +1299,99 @@ def _allocate_wave_extra(
         slots_left -= 1
     meta["slots_left"] = slots_left
     meta["all_saturated"] = all(counts[vs["spec"]["name"]] >= cap_by_vec[vs["spec"]["name"]] for vs in risky_open)
-    return extra, gap_driven, expert_info, meta
+    return extra, gap_driven, eff_all, expert_info, meta
+
+
+def _commit_exposure_and_residual(
+    vs: dict[str, Any],
+    s_v: float,
+    catch_table: dict[str, Any],
+) -> dict[str, tuple[float, float]]:
+    ams = vs["spec"]["atom_masses"]
+    tot_m = sum(ams.values())
+    if s_v <= 0.0 or tot_m <= 0.0:
+        return {}
+    by_c: dict[str, list[float]] = {}
+    for aid, m_a in ams.items():
+        cid = _atom_commit_key(aid)
+        m_miss = catch_miss_at(catch_table, vs["k_by_atom"].get(aid, 0))[1]
+        w = s_v * (m_a / tot_m)
+        pair = by_c.setdefault(cid, [0.0, 0.0])
+        pair[0] += w * max(0.0, 1.0 - m_miss)
+        pair[1] += w * m_miss
+    return {c: (pair[0], pair[1]) for c, pair in by_c.items()}
+
+
+def _vector_exposure(vs: dict[str, Any], s_v: float, catch_table: dict[str, Any]) -> float:
+    return sum(exp for exp, _ in _commit_exposure_and_residual(vs, s_v, catch_table).values())
+
+
+def _vector_empirical_unfound(vs: dict[str, Any], s_v: float, lambda_eff: float, catch_table: dict[str, Any]) -> float:
+    if lambda_eff <= 0.0 or vs["is_split_parent"]:
+        return 0.0
+    phi_v = vs["spec"]["phi"]
+    return sum(
+        (lambda_eff * res) / (1.0 + phi_v * lambda_eff * exp)
+        for exp, res in _commit_exposure_and_residual(vs, s_v, catch_table).values()
+    )
+
+
+def _branch_hazard_held_vectors(
+    vec_state: list[dict[str, Any]],
+    u_by_vec: dict[str, float],
+) -> tuple[set[str], float]:
+    """Hold highest-hazard D=0 active risky vectors open so closed-clean expected unfound stays < 1.0 (partition-invariant)."""
+    clean_risky = [
+        (u_by_vec.get(vs["spec"]["name"], 0.0), vs["spec"]["name"])
+        for vs in vec_state
+        if not vs["is_split_parent"] and vs["spec"]["risk"] > 0.0 and not vs["seam_backed"]
+        and not vs["all_bugs"] and not vs["seam_failed"]
+    ]
+    total_u = sum(u for u, _ in clean_risky)
+    if total_u < 1.0 - _SQRT_EPS:
+        return set(), total_u
+    clean_risky.sort(key=lambda item: (item[0], item[1]))
+    groups: list[list[tuple[float, str]]] = []
+    for u, vn in clean_risky:
+        if groups and abs(u - groups[-1][0][0]) <= _SQRT_EPS * max(1.0, u):
+            groups[-1].append((u, vn))
+        else:
+            groups.append([(u, vn)])
+    closed_u = 0.0
+    held: set[str] = set()
+    holding = False
+    for grp in groups:
+        grp_u = sum(u for u, _ in grp)
+        if holding or closed_u + grp_u >= 1.0 - _SQRT_EPS:
+            holding = True
+            held.update(vn for _, vn in grp)
+        else:
+            closed_u += grp_u
+    return held, total_u
+
+
+def _compute_branch_empirical_hazard(
+    vec_state: list[dict[str, Any]],
+    eff_all: dict[str, float],
+    catch_table: dict[str, Any],
+) -> tuple[dict[str, float], set[str], dict[str, Any]]:
+    """Level-invariant Gamma-Poisson posterior expected unfound bugs per vector from branch-wide verified D."""
+    d_branch = len({b for vs in vec_state for b in vs["all_bugs"]})
+    active_risky = [vs for vs in vec_state if not vs["is_split_parent"] and vs["spec"]["risk"] > 0.0 and not vs["seam_backed"]]
+    e_branch = sum(_vector_exposure(vs, eff_all.get(vs["spec"]["name"], 0.0), catch_table) for vs in active_risky)
+    lambda_eff = (float(d_branch) / e_branch) if (d_branch > 0 and e_branch > _SQRT_EPS) else 0.0
+    u_by_vec = {
+        vs["spec"]["name"]: _vector_empirical_unfound(vs, eff_all.get(vs["spec"]["name"], 0.0), lambda_eff, catch_table)
+        for vs in vec_state
+    }
+    held, clean_u_sum = _branch_hazard_held_vectors(vec_state, u_by_vec)
+    return u_by_vec, held, {
+        "branch_observed_blockers": d_branch,
+        "branch_detection_exposure": round(e_branch, 6),
+        "branch_empirical_rate": round(lambda_eff, 6),
+        "branch_clean_expected_unfound": round(clean_u_sum, 6),
+        "branch_hazard_held_vectors": sorted(held),
+    }
 
 
 def _capture_recapture_summary(runs: list[dict[str, Any]], alpha: float | None) -> tuple[dict[str, Any], bool]:
@@ -976,12 +1418,70 @@ def _secondary_expansion_count(est: dict[str, Any], zero_singletons: bool, unuse
     return min(unused_count, max(1, int(math.ceil(est_u))))
 
 
+def _discovery_excluded_bugs(vs: dict[str, Any]) -> list[str]:
+    """Single source of truth for bugs excluded by a discovery cohort (blind + known + ancestor + explicit)."""
+    return sorted(
+        {b for r in vs["discovery_runs"] for b in r["excluded_blockers"]}
+        | {b for r in vs["blind_runs"] for b in r["verified"]}
+        | set(vs["known_blockers"])
+        | set(vs["ancestor_bugs"])
+    )
+
+
+def _decide_discovery_cohort(
+    vs: dict[str, Any],
+    cfg: dict[str, Any],
+) -> tuple[str, str, str, bool, dict[str, Any] | None, list[ModelSpec]]:
+    """Run capture-recapture strictly on the residual discovery cohort so excluded bugs never corrupt overlap."""
+    unused = [m for m in cfg["reachable_pool"] if m.key not in vs["excluded_keys"]]
+    has_blocked = bool(cfg["unreachable"] or vs["failed_keys"])
+    excl = set(_discovery_excluded_bugs(vs))
+    disc_net = [{**r, "verified": sorted(set(r["verified"]) - excl)} for r in vs["discovery_runs"]]
+    k_d = len(disc_net)
+    d_disc = len({b for r in disc_net for b in r["verified"]})
+
+    if k_d == 1:
+        if unused:
+            want = min(len(unused), max(1, d_disc)) if d_disc > 0 else 1
+            reason = "discovery_models_finding_new_bugs" if d_disc > 0 else "second_discovery_model_required"
+            return "continue", "continue", reason, True, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], want)
+        if has_blocked:
+            return "flag", "pool_exhausted", "remaining_pool_models_unreachable", True, None, []
+        if d_disc == 0 and vs["has_unaudited_atoms"]:
+            return "flag", "pool_exhausted", "unaudited_atoms_pool_exhausted", True, None, []
+        if d_disc == 0:
+            return "stop", "fix_and_rereview", "discovery_cohort_clean_fix_and_rereview", True, None, []
+        return "flag", "pool_exhausted", "pool_exhausted_with_open_singletons", True, None, []
+
+    if d_disc == 0 and vs["has_unaudited_atoms"]:
+        if unused:
+            return "continue", "continue", "unaudited_atoms_remaining", True, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], 1)
+        return "flag", "pool_exhausted", "unaudited_atoms_pool_exhausted", True, None, []
+    if d_disc == 0:
+        return "stop", "fix_and_rereview", "discovery_cohort_clean_fix_and_rereview", True, None, []
+
+    est, zero_singletons = _capture_recapture_summary(disc_net, cfg["confidence_alpha"])
+    if est["can_stop"]:
+        return "stop", "fix_and_rereview", "saturated_observable_class", True, est, []
+    if unused:
+        reason = "unanimous_small_count_needs_capture_recapture_check" if zero_singletons else "discovery_models_finding_new_bugs"
+        expand_n = _secondary_expansion_count(est, zero_singletons, len(unused))
+        return "continue", "continue", reason, True, est, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], expand_n)
+    if has_blocked:
+        return "flag", "pool_exhausted", "remaining_pool_models_unreachable", True, est, []
+    if zero_singletons:
+        return "stop", "fix_and_rereview", "all_models_unanimous_fix_and_rereview", True, est, []
+    return "flag", "pool_exhausted", "pool_exhausted_with_open_singletons", True, est, []
+
+
 def _decide_positive_bugs(
     vs: dict[str, Any],
     cfg: dict[str, Any],
     planned_extra: int,
 ) -> tuple[str, str, str, bool, dict[str, Any] | None, list[ModelSpec]]:
-    runs = vs["distinct_runs"]
+    if vs["discovery_runs"]:
+        return _decide_discovery_cohort(vs, cfg)
+    runs = vs["blind_runs"]
     unused = [m for m in cfg["reachable_pool"] if m.key not in vs["excluded_keys"]]
     has_blocked = bool(cfg["unreachable"] or vs["failed_keys"])
     if len(runs) < 2:
@@ -1020,12 +1520,16 @@ def _decide_zero_bugs(
     catch_rates: dict[tuple[str, str], CatchRate],
     planned_extra: int,
     needs_gap_transfer: bool,
+    branch_u_hat: float,
+    branch_hazard_held: bool,
 ) -> tuple[str, str, str, bool, dict[str, Any] | None, list[ModelSpec]]:
     runs = vs["distinct_runs"]
     k = len(runs)
     unused = [m for m in cfg["reachable_pool"] if m.key not in vs["excluded_keys"]]
     has_blocked = bool(cfg["unreachable"] or vs["failed_keys"])
     budget_done = cfg["budget_minutes"] is not None and (cfg["elapsed_minutes"] >= cfg["budget_minutes"])
+    high_emp_hazard = bool(branch_hazard_held or branch_u_hat >= 1.0 - _SQRT_EPS)
+    evidence_continue = bool(high_emp_hazard or vs["ancestor_bugs"])
 
     cal_est = _joint_per_bug_calibration([r["model"].key for r in runs], catch_rates)
     if cal_est is not None and cfg["target_val"] is not None:
@@ -1034,26 +1538,42 @@ def _decide_zero_bugs(
     if needs_gap_transfer and not unused:
         return "flag", "pool_exhausted", "gap_brief_unrun_pool_exhausted", True, cal_est, []
     if k == 0:
-        if unused and (not budget_done or vs["failed_runs"]):
+        if unused and (not budget_done or vs["failed_runs"] or evidence_continue):
             want = min(len(unused), max(1, len(vs["failed_runs"]))) if (budget_done and vs["failed_runs"]) else max(1, planned_extra)
-            reason = "transfer_after_model_failure" if vs["failed_runs"] else "initial_mass_allocation"
+            reason = (
+                "transfer_after_model_failure" if vs["failed_runs"]
+                else ("parent_blockers_need_split_review" if (budget_done and vs["ancestor_bugs"]) else ("branch_empirical_hazard_above_one_bug" if (budget_done and high_emp_hazard) else "initial_mass_allocation"))
+            )
             return "continue", "continue", reason, False, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], want)
         return "flag", ("pool_exhausted" if not unused else "budget_exhausted"), "no_review_completed", True, None, []
     if cal_est is not None:
-        if cal_est["can_stop"] and k >= 2 and not needs_gap_transfer:
+        if cal_est["can_stop"] and k >= 2 and not needs_gap_transfer and not vs["has_unaudited_atoms"]:
             return "stop", "clean_stop", "calibrated_zero_shared_blind_spots", False, cal_est, []
         if unused and (not budget_done or needs_gap_transfer or vs["failed_runs"]):
-            reason = "gap_brief_transfer_after_model_failure" if needs_gap_transfer else ("shared_blind_spot_detected" if cal_est["jointly_missed_bugs"] else "calibration_target_unmet")
+            reason = "gap_brief_transfer_after_model_failure" if needs_gap_transfer else ("unaudited_atoms_remaining" if vs["has_unaudited_atoms"] else ("shared_blind_spot_detected" if cal_est["jointly_missed_bugs"] else "calibration_target_unmet"))
             return "continue", "continue", reason, False, cal_est, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], 1)
-        reason = "gap_brief_unrun_pool_exhausted" if needs_gap_transfer else ("shared_blind_spot_unclosed" if cal_est["jointly_missed_bugs"] else "remaining_pool_models_unreachable")
+        reason = "gap_brief_unrun_pool_exhausted" if needs_gap_transfer else ("unaudited_atoms_pool_exhausted" if vs["has_unaudited_atoms"] else ("shared_blind_spot_unclosed" if cal_est["jointly_missed_bugs"] else "remaining_pool_models_unreachable"))
         return "flag", "pool_exhausted", reason, True, cal_est, []
     if needs_gap_transfer and k >= 2:
         return "continue", "continue", "gap_brief_transfer_after_model_failure", False, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], 1)
     if k < 2 and not unused and has_blocked:
         return "flag", "pool_exhausted", "remaining_pool_models_unreachable", True, None, []
+    if k >= 2 and high_emp_hazard:
+        if unused:
+            reason = "unaudited_atoms_remaining" if vs["has_unaudited_atoms"] else "branch_empirical_hazard_above_one_bug"
+            return "continue", "continue", reason, False, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], 1)
+        reason = "unaudited_atoms_pool_exhausted" if vs["has_unaudited_atoms"] else "branch_hazard_pool_exhausted"
+        return "flag", "pool_exhausted", reason, True, None, []
+    if k >= 2 and vs["has_unaudited_atoms"]:
+        if not unused:
+            return "flag", "pool_exhausted", "unaudited_atoms_pool_exhausted", True, None, []
+        if budget_done:
+            return "flag", "budget_exhausted", "unaudited_atoms_budget_exhausted", True, None, []
+        return "continue", "continue", "unaudited_atoms_remaining", False, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], 1)
     if budget_done:
-        if k < 2 and vs["failed_runs"] and unused:
-            return "continue", "continue", "transfer_after_model_failure", False, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], 1)
+        if k < 2 and (vs["failed_runs"] or evidence_continue) and unused:
+            reason = "transfer_after_model_failure" if vs["failed_runs"] else ("parent_blockers_need_split_review" if vs["ancestor_bugs"] else "branch_empirical_hazard_above_one_bug")
+            return "continue", "continue", reason, False, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], 1)
         return ("flag" if k < 2 else "stop"), "budget_exhausted", "budget_exhausted", (k < 2), None, []
     if k < 2 and unused:
         reason = "transfer_after_model_failure" if vs["failed_runs"] else "second_independent_model_required"
@@ -1065,8 +1585,28 @@ def _decide_zero_bugs(
     return "stop", "clean_stop", "independent_models_clean", False, None, []
 
 
+def _compute_atom_coverage(
+    v: dict[str, Any],
+    distinct_runs: list[dict[str, Any]],
+) -> tuple[dict[str, int], list[str], float, bool]:
+    ams = v["atom_masses"]
+    k_by_atom = {
+        a: sum(1 for r in distinct_runs if r["audited_atoms"] is None or a in r["audited_atoms"])
+        for a in ams
+    }
+    any_tracking = any(r["audited_atoms"] is not None for r in distinct_runs)
+    unaudited = sorted(
+        [a for a, m in ams.items() if m > 0.0 and k_by_atom.get(a, 0) == 0],
+        key=lambda a: (-ams[a], a),
+    ) if (distinct_runs and any_tracking) else []
+    tot_m = sum(ams.values())
+    audited_m = sum(m for a, m in ams.items() if k_by_atom.get(a, 0) > 0)
+    cov = 1.0 if tot_m <= 0.0 else (round(audited_m / tot_m, 6) if distinct_runs else 0.0)
+    return k_by_atom, unaudited, cov, bool(unaudited)
+
+
 def _dedupe_active_failures(failed_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deduplicate repeat failure entries for the same model on one vector, preserving gap_brief metadata."""
+    """Deduplicate repeat failure entries for the same model on one vector, preserving gap_brief and checkpoint metadata."""
     by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for f in failed_runs:
         key = f["model"].key
@@ -1074,7 +1614,8 @@ def _dedupe_active_failures(failed_runs: list[dict[str, Any]]) -> list[dict[str,
         bm = f["brief_mode"] or (prev["brief_mode"] if prev else "")
         if prev and prev["brief_mode"] in ("gap_brief", "standard_with_gap_focus") and bm not in ("gap_brief", "standard_with_gap_focus"):
             bm = prev["brief_mode"]
-        by_key[key] = {**f, "brief_mode": bm}
+        ckpt = f.get("checkpoint_file") or (prev.get("checkpoint_file") if prev else None)
+        by_key[key] = {**f, "brief_mode": bm, "checkpoint_file": ckpt}
     return list(by_key.values())
 
 
@@ -1083,6 +1624,7 @@ def _build_vector_state(
     runs: list[dict[str, Any]],
     failed_runs: list[dict[str, Any]],
     seams_by_name: dict[str, dict[str, Any]],
+    parent_by_child: dict[str, str],
 ) -> dict[str, Any]:
     seen_keys: set[tuple[str, str]] = set()
     distinct_runs: list[dict[str, Any]] = []
@@ -1095,6 +1637,9 @@ def _build_vector_state(
         distinct_runs.append(r)
     active_failures = _dedupe_active_failures(failed_runs)
     failed_keys = {f["model"].key for f in active_failures}
+    blind_runs = [r for r in distinct_runs if r["review_mode"] == "blind"]
+    discovery_runs = [r for r in distinct_runs if r["review_mode"] == "discovery"]
+    k_by_atom, unaudited_atoms, atom_cov, has_unaudited = _compute_atom_coverage(v, distinct_runs)
     reviewer_bugs = sorted({b for r in distinct_runs for b in r["verified"]})
     known_blockers = list(v.get("known_blockers") or [])
     seam_failed = bool(v["seams"]) and any(seams_by_name[s]["verdict"] != "verified" for s in v["seams"])
@@ -1104,11 +1649,18 @@ def _build_vector_state(
     return {
         "spec": v,
         "distinct_runs": distinct_runs,
+        "blind_runs": blind_runs,
+        "discovery_runs": discovery_runs,
         "seen_keys": seen_keys,
         "failed_runs": active_failures,
+        "handoff_checkpoints": sorted({str(f["checkpoint_file"]) for f in active_failures if f.get("checkpoint_file")}),
         "failed_keys": failed_keys,
         "excluded_keys": seen_keys | failed_keys,
         "used_providers": {r["model"].provider for r in distinct_runs},
+        "k_by_atom": k_by_atom,
+        "unaudited_atoms": unaudited_atoms,
+        "atom_coverage": atom_cov,
+        "has_unaudited_atoms": has_unaudited,
         "reviewer_bugs": reviewer_bugs,
         "known_blockers": known_blockers,
         "all_bugs": sorted(set(reviewer_bugs) | set(known_blockers)),
@@ -1119,7 +1671,35 @@ def _build_vector_state(
         "prior_gap": prior_gap,
         "failed_gap": failed_gap,
         "explicit_standard_only": explicit_standard_only,
+        "is_split_parent": bool(v["split_into"]),
+        "parent_vector": parent_by_child.get(v["name"]),
+        "ancestor_bugs": [],
+        "parent_audited": False,
+        "child_starts_discovery": False,
     }
+
+
+def _collect_ancestors(vname: str, parent_by_child: dict[str, str]) -> list[str]:
+    ancs: list[str] = []
+    cur = parent_by_child.get(vname)
+    while cur is not None:
+        ancs.append(cur)
+        cur = parent_by_child.get(cur)
+    return ancs
+
+
+def _annotate_split_ancestors(
+    vec_state: list[dict[str, Any]],
+    vec_state_by_name: dict[str, dict[str, Any]],
+    parent_by_child: dict[str, str],
+) -> None:
+    for vs in vec_state:
+        ancs = [vec_state_by_name[an] for an in _collect_ancestors(vs["spec"]["name"], parent_by_child)]
+        anc_bugs = sorted({b for a in ancs for b in a["all_bugs"]})
+        parent_audited = any(a["k_by_atom"].get(aid, 0) > 0 for a in ancs for aid in vs["spec"]["atom_masses"])
+        vs["ancestor_bugs"] = anc_bugs
+        vs["parent_audited"] = parent_audited
+        vs["child_starts_discovery"] = bool(vs["parent_vector"] and parent_audited and anc_bugs)
 
 
 def _decide_external_blockers(
@@ -1144,8 +1724,12 @@ def _decide_vector_outcome(
     catch_rates: dict[tuple[str, str], CatchRate],
     planned_extra: int,
     gap_lifted: bool,
+    branch_u_hat: float,
+    branch_hazard_held: bool,
     violations: list[str],
 ) -> tuple[str, str, str, bool, dict[str, Any] | None, list[ModelSpec]]:
+    if vs["is_split_parent"]:
+        return "stop", "split", "split_into_sub_vectors", bool(vs["all_bugs"] or vs["seam_failed"]), None, []
     v, runs = vs["spec"], vs["distinct_runs"]
     k, d_rev = len(runs), len(vs["reviewer_bugs"])
     non_worker_runs = [r for r in runs if cfg["worker_key"] is None or r["model"].key != cfg["worker_key"]]
@@ -1162,11 +1746,13 @@ def _decide_vector_outcome(
         if not unused:
             return "flag", "pool_exhausted", "remaining_pool_models_unreachable", True, None, []
         return "continue", "continue", "needs_initial_review", False, None, _pick_models(cfg["reachable_pool"], vs["excluded_keys"], vs["used_providers"], cfg["worker_key"], 1)
+    if vs["discovery_runs"] and (d_rev > 0 or vs["has_external_proof"] or vs["ancestor_bugs"]):
+        return _decide_discovery_cohort(vs, cfg)
     if d_rev > 0:
         return _decide_positive_bugs(vs, cfg, planned_extra)
     if vs["has_external_proof"]:
         return _decide_external_blockers(vs, cfg, planned_extra)
-    return _decide_zero_bugs(vs, cfg, rb, catch_rates, planned_extra, _needs_gap_transfer(vs, cfg, gap_lifted))
+    return _decide_zero_bugs(vs, cfg, rb, catch_rates, planned_extra, _needs_gap_transfer(vs, cfg, gap_lifted), branch_u_hat, branch_hazard_held)
 
 
 def _evaluate_one_vector(
@@ -1175,25 +1761,60 @@ def _evaluate_one_vector(
     catch_rates: dict[tuple[str, str], CatchRate],
     planned_extra: int,
     gap_lifted: bool,
+    branch_u_hat: float,
+    branch_hazard_held: bool,
+    eff_share: float,
+    mean_risky_share: float,
     total_mass: float,
     total_gap: float,
 ) -> dict[str, Any]:
     v, runs = vs["spec"], vs["distinct_runs"]
     k, D = len(runs), len(vs["all_bugs"])
     violations = list(vs["violations"])
-    rb = residual_risk_with_bracket(v["commit_masses"], v["phi"], k, cfg["catch_table"])
-    action, verdict, reason, blocked, est, next_models = _decide_vector_outcome(vs, cfg, rb, catch_rates, planned_extra, gap_lifted, violations)
+    rb = residual_risk_with_bracket(v["atom_masses"], v["phi"], vs["k_by_atom"], cfg["catch_table"])
+    action, verdict, reason, blocked, est, next_models = _decide_vector_outcome(
+        vs, cfg, rb, catch_rates, planned_extra, gap_lifted, branch_u_hat, branch_hazard_held, violations,
+    )
 
-    share = round(v["mass"] / total_mass, 6) if total_mass > 0.0 else 0.0
-    gap_share = round(v["gap_mass"] / total_gap, 6) if total_gap > 0.0 else 0.0
+    share = 0.0 if vs["is_split_parent"] else (round(v["mass"] / total_mass, 6) if total_mass > 0.0 else 0.0)
+    gap_share = 0.0 if vs["is_split_parent"] else (round(v["gap_mass"] / total_gap, 6) if total_gap > 0.0 else 0.0)
+    split_rec = bool(
+        (not vs["is_split_parent"])
+        and action == "flag"
+        and verdict == "pool_exhausted"
+        and reason in _SPLITTABLE_REASONS
+        and len(v["atom_masses"]) >= 2
+    )
+    split_focus = (
+        vs["unaudited_atoms"] or sorted(v["atom_masses"], key=lambda a: (-v["atom_masses"][a], a))
+    ) if split_rec else []
+    oracle_amp = bool((not vs["is_split_parent"]) and D > 0 and (not v["seams"]) and (not v["oracle_checked"]))
+    wave1_oracle = bool(
+        (not vs["is_split_parent"])
+        and v["risk"] > 0.0
+        and (not v["seams"])
+        and (not v["oracle_checked"])
+        and D == 0
+        and action == "continue"
+        and (v["stateful_seam"] or (k == 0 and mean_risky_share > 0.0 and eff_share >= mean_risky_share - _SQRT_EPS))
+    )
     return {
         "name": v["name"], "risk": round_risk(v["risk"]), "mass": round(v["mass"], 6), "share": share,
         "gap_mass": round(v["gap_mass"], 6), "gap_share": gap_share, "gap_lifted": gap_lifted, "brief_mode": "standard",
         "phi": round(v["phi"], 6), "target": v["target"], "finder_checks": v["finder_checks"],
         "kind_scope_upper_bound": v["kind_scope_upper_bound"], **rb,
-        "reviewers_completed": k, "failed_reviews": len(vs["failed_runs"]),
+        "reviewers_completed": k, "blind_reviewers_completed": len(vs["blind_runs"]),
+        "discovery_reviewers_completed": len(vs["discovery_runs"]), "failed_reviews": len(vs["failed_runs"]),
+        "handoff_checkpoints": vs["handoff_checkpoints"],
+        "atom_coverage": vs["atom_coverage"], "unaudited_atoms": vs["unaudited_atoms"],
+        "branch_expected_unfound": round(branch_u_hat, 6), "branch_hazard_held": bool(branch_hazard_held),
         "observed_blockers": D, "known_blockers": len(vs["known_blockers"]),
-        "seam_failed": vs["seam_failed"], "action": action, "verdict": verdict,
+        "seam_failed": vs["seam_failed"], "stateful_seam": v["stateful_seam"], "oracle_checked": v["oracle_checked"],
+        "wave1_oracle_recommended": wave1_oracle, "oracle_amplification_recommended": oracle_amp,
+        "split_into": v["split_into"], "parent_vector": vs["parent_vector"],
+        "split_recommended": split_rec, "split_focus_atoms": split_focus,
+        "next_review_mode": None, "exclude_known_blockers": [],
+        "action": action, "verdict": verdict,
         "reason": reason, "landing_blocked": blocked, "rule_violations": violations,
         "estimate": est, "plain_range": format_plain_range(est),
         "next_models": [m.to_dict() for m in next_models],
@@ -1231,12 +1852,41 @@ def _vector_brief_summary(modes: list[str]) -> str:
     return "standard"
 
 
+_DISCOVERY_REASONS = frozenset({
+    "models_still_finding_new_bugs",
+    "discovery_models_finding_new_bugs",
+    "second_discovery_model_required",
+    "unaudited_atoms_remaining",
+    "branch_empirical_hazard_above_one_bug",
+    "known_blockers_need_deeper_review",
+})
+
+
+def _resolve_vector_review_mode(
+    vo: dict[str, Any],
+    vs: dict[str, Any],
+) -> tuple[str, list[str]]:
+    """Assign blind vs discovery review_mode (Option 2-A + Pick 3-A)."""
+    if not vo["next_models"]:
+        return "blind", []
+    excl = _discovery_excluded_bugs(vs)
+    if vo["reason"] == "unanimous_small_count_needs_capture_recapture_check":
+        return ("discovery", excl) if vs["discovery_runs"] else ("blind", [])
+    if vs["child_starts_discovery"] or vs["discovery_runs"]:
+        return "discovery", excl
+    if len(vs["blind_runs"]) < 2:
+        return "blind", []
+    if vo["reason"] in _DISCOVERY_REASONS:
+        return "discovery", excl
+    return "blind", []
+
+
 def _assign_reviewer_brief_modes(
     vec_outputs: list[dict[str, Any]],
     vec_state_by_name: dict[str, dict[str, Any]],
     worker_key: tuple[str, str] | None,
 ) -> None:
-    """Assign brief_mode per reviewer: rotate gap_brief across non-worker models and keep 1-reviewer vectors standard+gap."""
+    """Assign per-model brief_mode and review_mode (rotating gap_brief across non-worker models)."""
     gap_slot_idx = 0
     for vo in vec_outputs:
         vs = vec_state_by_name[vo["name"]]
@@ -1252,17 +1902,79 @@ def _assign_reviewer_brief_modes(
         )
         if "gap_brief" in modes and len(modes) >= 2:
             gap_slot_idx += 1
-        vo["next_models"] = [{**m, "brief_mode": bm} for m, bm in zip(vo["next_models"], modes)]
+        rev_mode, excl = _resolve_vector_review_mode(vo, vs)
+        vo["next_models"] = [{**m, "brief_mode": bm, "review_mode": rev_mode} for m, bm in zip(vo["next_models"], modes)]
         vo["brief_mode"] = _vector_brief_summary(modes)
+        vo["next_review_mode"] = rev_mode if vo["next_models"] else None
+        vo["exclude_known_blockers"] = excl if (rev_mode == "discovery" and vo["next_models"]) else []
+
+
+def _format_model_tag(m: dict[str, Any], show_brief: bool, show_mode: bool) -> str:
+    tags = []
+    if show_mode:
+        tags.append(m.get("review_mode", "blind"))
+    if show_brief:
+        tags.append(m.get("brief_mode", "standard"))
+    base = f"{m['provider']}/{m['model']}"
+    return f"{base} [{', '.join(tags)}]" if tags else base
 
 
 def _format_next_action(vo: dict[str, Any]) -> str:
-    has_non_std = any(m.get("brief_mode", "standard") != "standard" for m in vo["next_models"])
-    models_s = ", ".join(
-        f"{m['provider']}/{m['model']} [{m['brief_mode']}]" if has_non_std else f"{m['provider']}/{m['model']}"
-        for m in vo["next_models"]
-    )
-    return f"{vo['name']}: dispatch {models_s} ({vo['reason']})"
+    show_brief = any(m.get("brief_mode", "standard") != "standard" for m in vo["next_models"])
+    show_mode = any(m.get("review_mode", "blind") != "blind" for m in vo["next_models"])
+    models_s = ", ".join(_format_model_tag(m, show_brief, show_mode) for m in vo["next_models"])
+    extras: list[str] = [vo["reason"]]
+    if vo.get("exclude_known_blockers"):
+        extras.append("skip=" + ",".join(vo["exclude_known_blockers"]))
+    if vo.get("unaudited_atoms"):
+        extras.append("unaudited=" + ",".join(vo["unaudited_atoms"][:6]))
+    if vo.get("handoff_checkpoints"):
+        extras.append("checkpoint=" + ",".join(vo["handoff_checkpoints"]))
+    return f"{vo['name']}: dispatch {models_s} ({'; '.join(extras)})"
+
+
+def _build_advisory_actions(vec_outputs: list[dict[str, Any]], vec_state_by_name: dict[str, dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for vo in vec_outputs:
+        if vo.get("split_recommended"):
+            n_atoms = len(vec_state_by_name[vo["name"]]["spec"]["atom_masses"])
+            n_un = len(vo.get("unaudited_atoms") or [])
+            lines.append(f"{vo['name']}: split into disjoint sub-vectors over remaining atoms/faces ({n_atoms} atoms, {n_un} unaudited) to reset model pool")
+        if vo.get("oracle_amplification_recommended"):
+            lines.append(f"{vo['name']}: amplify {vo['observed_blockers']} proven blocker(s) via repo-native executable oracle / family sweep before closing")
+        if vo.get("wave1_oracle_recommended"):
+            lines.append(f"{vo['name']}: run parallel Wave-1 repo-native executable oracle (format/persistence, lock/drop, differential, or boundary sweep) alongside blind reviewers")
+    return lines
+
+
+def _build_outcome_record(
+    vec_outputs: list[dict[str, Any]],
+    vec_state_by_name: dict[str, dict[str, Any]],
+    target: str,
+) -> dict[str, Any]:
+    """Emit root-level outcome_record rolling up split subtrees so parent bugs never vanish from calibration."""
+    vo_by_name = {vo["name"]: vo for vo in vec_outputs}
+    rows: list[dict[str, Any]] = []
+    for vo in vec_outputs:
+        if vo["parent_vector"] is not None:
+            continue
+        if not vo["split_into"]:
+            rows.append({
+                "name": vo["name"], "hist_share": vo["share"], "gap_share": vo["gap_share"],
+                "reviewers_completed": vo["reviewers_completed"], "observed_blockers": vo["observed_blockers"],
+            })
+            continue
+        leaves = _split_leaves(vo["name"], vec_state_by_name)
+        subtree = _split_subtree(vo["name"], vec_state_by_name)
+        bugs = {b for sn in subtree for b in vec_state_by_name[sn]["all_bugs"]}
+        rows.append({
+            "name": vo["name"],
+            "hist_share": round(sum(vo_by_name[ln]["share"] for ln in leaves), 6),
+            "gap_share": round(sum(vo_by_name[ln]["gap_share"] for ln in leaves), 6),
+            "reviewers_completed": _subtree_effective_k(vo["name"], subtree, vec_state_by_name),
+            "observed_blockers": len(bugs),
+        })
+    return {"target": target, "vectors": rows}
 
 
 def _collect_payload_receipts(payload: dict[str, Any], external_receipts: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -1293,27 +2005,37 @@ def evaluate_ledger(
     cfg = _parse_config(payload)
     catch_rates = {**(external_catch_rates or {}), **parse_catch_rate_map(payload.get("model_catch_rates"), "model_catch_rates")}
     seams_by_name, seam_outputs, any_seam_failed = _parse_seams(payload.get("seams"))
-    vectors, revs_by_vec, failed_by_vec = _parse_vectors_and_reviews(payload, cfg["pool_by_key"], seams_by_name)
+    vectors, revs_by_vec, failed_by_vec, parent_by_child = _parse_vectors_and_reviews(payload, cfg["pool_by_key"], seams_by_name)
     _validate_no_contradictory_reviews(revs_by_vec, failed_by_vec)
     all_receipts = _collect_payload_receipts(payload, external_receipts)
     if all_receipts:
         _merge_receipt_failures(all_receipts, revs_by_vec, failed_by_vec, cfg["pool_by_key"])
-    _promote_blocked_models(cfg, failed_by_vec)
+    _promote_blocked_models(cfg, revs_by_vec, failed_by_vec)
     raw_outcomes = payload.get("past_review_outcomes") or []
     if not isinstance(raw_outcomes, list):
         raise ValidationError("past_review_outcomes must be a list")
     outcomes = [*(external_outcomes or []), *raw_outcomes]
 
-    vec_state = [_build_vector_state(v, revs_by_vec[v["name"]], failed_by_vec[v["name"]], seams_by_name) for v in vectors]
+    vec_state = [_build_vector_state(v, revs_by_vec[v["name"]], failed_by_vec[v["name"]], seams_by_name, parent_by_child) for v in vectors]
     vec_state_by_name = {vs["spec"]["name"]: vs for vs in vec_state}
-    planned_extra, gap_driven, expert_info, wave_meta = _allocate_wave_extra(vec_state, cfg, outcomes, catch_rates)
-    phi_global = vectors[0]["phi"] if vectors else 0.0
-    total_mass = sum(v["mass"] for v in vectors)
-    total_gap = sum(v["gap_mass"] for v in vectors)
-    change_risk = compose_change_risk([v["commit_masses"] for v in vectors], phi_global)
+    _annotate_split_ancestors(vec_state, vec_state_by_name, parent_by_child)
+    planned_extra, gap_driven, eff_all, expert_info, wave_meta = _allocate_wave_extra(vec_state, vec_state_by_name, cfg, outcomes, catch_rates)
+    u_hat_by_vec, hazard_held, branch_hazard = _compute_branch_empirical_hazard(vec_state, eff_all, cfg["catch_table"])
+    active_state = [vs for vs in vec_state if not vs["is_split_parent"]]
+    risky_active = [vs for vs in active_state if vs["spec"]["risk"] > 0.0 and not vs["seam_backed"]]
+    mean_risky_share = (1.0 / float(len(risky_active))) if risky_active else 0.0
+    phi_global = active_state[0]["spec"]["phi"] if active_state else (vectors[0]["phi"] if vectors else 0.0)
+    total_mass = sum(vs["spec"]["mass"] for vs in active_state)
+    total_gap = sum(vs["spec"]["gap_mass"] for vs in active_state)
+    change_risk = compose_change_risk([vs["spec"]["commit_masses"] for vs in active_state], phi_global)
 
     vec_outputs = [
-        _evaluate_one_vector(vs, cfg, catch_rates, planned_extra[vs["spec"]["name"]], gap_driven[vs["spec"]["name"]], total_mass, total_gap)
+        _evaluate_one_vector(
+            vs, cfg, catch_rates, planned_extra[vs["spec"]["name"]],
+            gap_driven[vs["spec"]["name"]], u_hat_by_vec[vs["spec"]["name"]],
+            vs["spec"]["name"] in hazard_held, eff_all.get(vs["spec"]["name"], 0.0),
+            mean_risky_share, total_mass, total_gap,
+        )
         for vs in vec_state
     ]
     unit_cost = statistics.fmean([m.cost_minutes for m in cfg["reachable_pool"] if m.cost_minutes is not None] or [1.0])
@@ -1325,7 +2047,7 @@ def evaluate_ledger(
         eff_rem = hard_cap_rem
         recharge["effective_remaining_budget"] = hard_cap_rem
         recharge["effective_budget_minutes"] = round(min(recharge["effective_budget_minutes"], cfg["max_budget_minutes"]), 6)
-        re_extra = max(0.0, recharge["effective_budget_minutes"] - cfg["budget_minutes"])
+        re_extra = max(0.0, hard_cap_rem - rem_budget)
         recharge["recharged_minutes"] = round(re_extra, 6)
         recharge["recharged_slots"] = int((re_extra + _SQRT_EPS * max(1.0, unit_cost)) // unit_cost) if re_extra > _SQRT_EPS else 0
         recharge["recharge_capped_by_max_budget"] = True
@@ -1344,6 +2066,7 @@ def evaluate_ledger(
 
     allocated_by_vec = {vo["name"]: vo["next_models"] for vo in vec_outputs}
     next_actions = [_format_next_action(vo) for vo in vec_outputs if vo["action"] == "continue"]
+    advisory_actions = _build_advisory_actions(vec_outputs, vec_state_by_name)
     lanes_lines = [
         f"ledger: {vo['name']} risk={vo['risk']:.4f} share={vo['share']:.4f} k={vo['reviewers_completed']} D={vo['observed_blockers']} action={vo['action']} reason={vo['reason']}"
         for vo in vec_outputs
@@ -1352,7 +2075,7 @@ def evaluate_ledger(
     any_continue = any(vo["action"] == "continue" for vo in vec_outputs)
     any_blocked = any_seam_failed or any(vo["landing_blocked"] for vo in vec_outputs)
 
-    ch_rb = change_residual_risk_with_bracket([(vs["spec"]["commit_masses"], len(vs["distinct_runs"])) for vs in vec_state], phi_global, cfg["catch_table"])
+    ch_rb = change_residual_risk_with_bracket([(vs["spec"]["atom_masses"], vs["k_by_atom"]) for vs in active_state], phi_global, cfg["catch_table"])
     overall = "flagged" if (any_flag or any_seam_failed) else ("continue" if any_continue else "complete")
     planned_models = [m for ms in allocated_by_vec.values() for m in ms]
     planned_cost = round(sum(float(m.get("cost_minutes") or unit_cost) for m in planned_models), 6)
@@ -1371,24 +2094,13 @@ def evaluate_ledger(
     )
     ch_risk_rounded = round_risk(change_risk)
     cal_public = {k: v for k, v in expert_info.items() if not k.startswith("_")}
-    outcome_record = {
-        "target": cfg["target"],
-        "vectors": [
-            {
-                "name": vo["name"],
-                "hist_share": vo["share"],
-                "gap_share": vo["gap_share"],
-                "reviewers_completed": vo["reviewers_completed"],
-                "observed_blockers": vo["observed_blockers"],
-            }
-            for vo in vec_outputs
-        ],
-    }
+    outcome_record = _build_outcome_record(vec_outputs, vec_state_by_name, cfg["target"])
     failed_notes = [
         {
             "vector": vs["spec"]["name"],
             "model": f["model"].label,
             "reason": f"{f['status']}: {f['reason']}" + (f" ({f['brief_mode']})" if f["brief_mode"] else ""),
+            **({"checkpoint_file": f["checkpoint_file"]} if f.get("checkpoint_file") else {}),
         }
         for vs in vec_state
         for f in vs["failed_runs"]
@@ -1436,11 +2148,13 @@ def evaluate_ledger(
             "budget_exceeded": budget_exceeded,
             "budget_overrun": budget_overrun,
             "wave_stop_reason": wave_stop,
+            "branch_empirical_hazard": branch_hazard,
             **recharge,
             "change_risk": ch_risk_rounded,
             **ch_rb,
         },
         "seams": seam_outputs, "vectors": vec_outputs, "next_actions": next_actions,
+        "advisory_actions": advisory_actions,
         "could_not_test": could_not_test,
         "lanes_log_lines": lanes_lines,
     }

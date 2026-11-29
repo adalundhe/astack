@@ -1,4 +1,6 @@
 """Behaviour tests for cross-harness dispatch (bin/astack-dispatch) and multi-harness eval runner (scripts/eval.py)."""
+from __future__ import annotations
+
 import importlib.util
 import json
 import os
@@ -7,9 +9,13 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import unittest
 from pathlib import Path
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    tomllib = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
@@ -40,19 +46,30 @@ class DispatchTest(unittest.TestCase):
         self.work = self.dir / "work"
         self.work.mkdir()
 
-    def run_dispatch(self, *args, path_dir: Path | None = None, stdin: str | None = None):
+    def run_dispatch(
+        self,
+        *args,
+        path_dir: Path | None = None,
+        stdin: str | None = None,
+        extra_env: dict[str, str] | None = None,
+        caller_cwd: Path | None = None,
+    ):
         env = {
             **os.environ,
             "PATH": f"{path_dir or self.stub_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
             "ASTACK_DISPATCH_STRICT_PATH": "1",
             "ASTACK_DISPATCH_STATE_DIR": str(self.dir / "dispatch-state"),
             "ASTACK_HOME": str(self.dir / "sandbox-astack"),
+            "XDG_CONFIG_HOME": str(self.dir / "xdg-config"),
         }
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [sys.executable, "-B", str(BIN / "astack-dispatch"), *args],
             capture_output=True,
             text=True,
             input=stdin,
+            cwd=caller_cwd or self.work,
             env=env,
         )
 
@@ -182,7 +199,8 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(Path(prev_cx["argv"][prev_cx["argv"].index("-C") + 1]).resolve(), repro_out.resolve())
         self.assertIn("sandbox_workspace_write.exclude_slash_tmp=true", prev_cx["argv"])
         self.assertIn("sandbox_workspace_write.exclude_tmpdir_env_var=true", prev_cx["argv"])
-        self.assertIn("sandbox_workspace_write.writable_roots=[]", prev_cx["argv"])
+        ckpt_dir = (self.dir / "sandbox-astack" / "work" / "reviews" / "checkpoints").resolve()
+        self.assertIn(f"sandbox_workspace_write.writable_roots=[{json.dumps(str(ckpt_dir))}]", prev_cx["argv"])
         self.assertEqual(Path(prev_cx["repro_dir"]).resolve(), repro_out.resolve())
 
         res_cx_both = self.run_dispatch(
@@ -196,7 +214,10 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(Path(prev_both["argv"][prev_both["argv"].index("-C") + 1]).resolve(), review_out.resolve())
         self.assertEqual(Path(prev_both["review_dir"]).resolve(), review_out.resolve())
         self.assertEqual(Path(prev_both["repro_dir"]).resolve(), repro_out.resolve())
-        self.assertIn(f"sandbox_workspace_write.writable_roots=[{json.dumps(str(repro_out.resolve()))}]", prev_both["argv"])
+        self.assertIn(
+            f"sandbox_workspace_write.writable_roots=[{json.dumps(str(repro_out.resolve()))}, {json.dumps(str(ckpt_dir))}]",
+            prev_both["argv"],
+        )
 
         # Overlapping --repro-dir in EITHER direction (inside --cwd OR ancestor of --cwd) MUST be rejected (exit 2)!
         bad_repro = self.work / "repros"
@@ -295,7 +316,8 @@ class DispatchTest(unittest.TestCase):
         repro_codex = self.dir / "repros-codex"
         ok_codex = self.run_dispatch(
             "run", "--settings", str(settings), "--provider", "openai", "--model", "gpt-5.4",
-            "--vector", "auth", "--brief-mode", "gap_brief", "--cwd", str(self.work), "--repro-dir", str(repro_codex),
+            "--vector", "auth", "--brief-mode", "gap_brief", "--review-mode", "discovery",
+            "--cwd", str(self.work), "--repro-dir", str(repro_codex),
             "--prompt", "Review auth.py", "--out", str(out_codex), "--json",
         )
         self.assertEqual(ok_codex.returncode, 0, ok_codex.stderr)
@@ -303,6 +325,7 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(payload["harness"], "codex")
         self.assertEqual(payload["vector"], "auth")
         self.assertEqual(payload["brief_mode"], "gap_brief")
+        self.assertEqual(payload["review_mode"], "discovery")
         self.assertIn("BLOCKED: token replay", out_codex.read_text())
         self.assertIn(f"TMPDIR={(repro_codex / '.tmp').resolve()}", out_codex.read_text())
         self.assertTrue((repro_codex / ".tmp").is_dir())
@@ -312,6 +335,7 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(rec["provider"], "openai")
         self.assertEqual(rec["model"], "gpt-5.4")
         self.assertEqual(rec["brief_mode"], "gap_brief")
+        self.assertEqual(rec["review_mode"], "discovery")
         self.assertEqual(rec["exit_code"], 0)
 
         # Approved Pi model -> runs cleanly, AND ASTACK_DISPATCH_RECEIPT_DIR persists a receipt even without --out!
@@ -321,6 +345,8 @@ class DispatchTest(unittest.TestCase):
             "PATH": f"{self.stub_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
             "ASTACK_DISPATCH_STRICT_PATH": "1",
             "ASTACK_DISPATCH_RECEIPT_DIR": str(env_rdir),
+            "ASTACK_HOME": str(self.dir / "sandbox-astack"),
+            "XDG_CONFIG_HOME": str(self.dir / "xdg-config"),
         }
         ok_pi_env = subprocess.run(
             [
@@ -375,10 +401,26 @@ class DispatchTest(unittest.TestCase):
         review_receipts = list(review_bundle.glob("*.receipt.json"))
         self.assertEqual(len(review_receipts), 1, f"expected receipt inside --review-dir, got {review_receipts}")
         blk_rec = json.loads(review_receipts[0].read_text())
-        self.assertEqual(blk_rec["state"], "failed")
+        self.assertEqual(blk_rec["state"], "blocked")
         self.assertEqual(blk_rec["exit_code"], 1)
         self.assertEqual(blk_rec["brief_mode"], "gap_brief")
-        self.assertIn("content filter", (blk_rec.get("note") or "").lower())
+        self.assertIn("invalid_prompt", (blk_rec.get("note") or "").lower())
+
+        # Ordinary non-refusal crash (even with database phrases like "blocked due to WAL lock") MUST stay state="failed"!
+        _make_stub(
+            self.stub_bin,
+            "codex",
+            'echo "thread panicked: writer blocked due to WAL lock held by reader" >&2\nexit 1\n',
+        )
+        crash_bundle = self.dir / "crash-bundle"
+        crash_run = self.run_dispatch(
+            "run", "--settings", str(settings), "--provider", "openai", "--model", "gpt-5.4",
+            "--vector", "wal-storage", "--cwd", str(self.work), "--review-dir", str(crash_bundle),
+            "--state-dir", str(state_dir), "--prompt", "Review wal", "--json",
+        )
+        self.assertEqual(crash_run.returncode, 1)
+        crash_rec = json.loads(next(crash_bundle.glob("*.receipt.json")).read_text())
+        self.assertEqual(crash_rec["state"], "failed")
 
         # Feed --receipts <review_bundle> straight into astack-review-ledger (without listing failed_reviews!):
         # gpt-5.4 must be blocked GLOBALLY (neither planner-dialect NOR wal-storage gets gpt-5.4) and gap_brief transfers!
@@ -581,6 +623,206 @@ class DispatchTest(unittest.TestCase):
         self.assertTrue(rev_prev["system_prompt_file"].endswith("agents/reviewer.md"))
         self.assertIn(str((ROOT / "skills").resolve()), rev_prev["argv"][-1])
 
+    def test_strict_worker_and_researcher_pools_never_cross_leak_reviewer_pool(self):
+        for cli in ("codex", "agy", "pi"):
+            _make_stub(self.stub_bin, cli, "exit 0\n")
+        settings = self.dir / "multi-pool-settings.json"
+        settings.write_text(json.dumps({
+            "reviewer_pool": [
+                {"provider": "anthropic", "model": "claude-sonnet-4-6", "effort": "high", "harness": "pi"},
+            ],
+            "worker_pool": [
+                {"provider": "openai", "model": "gpt-5.4", "effort": "high", "harness": "codex"},
+            ],
+            "researcher_pool": [
+                {"provider": "google", "model": "gemini-2.5-pro", "effort": "medium", "harness": "agy"},
+            ],
+        }))
+
+        # check-pool --role all validates all 3 dedicated pools cleanly
+        chk_all = self.run_dispatch("check-pool", "--settings", str(settings), "--role", "all", "--json")
+        self.assertEqual(chk_all.returncode, 0, chk_all.stderr)
+        all_data = json.loads(chk_all.stdout)
+        self.assertTrue(all_data["all_reachable"])
+        self.assertEqual(set(all_data["pools"].keys()), {"reviewer", "worker", "researcher"})
+
+        # Approved worker_pool entry dispatches cleanly
+        ok_wrk = self.run_dispatch(
+            "run", "--role", "worker", "--settings", str(settings),
+            "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(self.work), "--prompt", "Optimize", "--dry-run", "--json",
+        )
+        self.assertEqual(ok_wrk.returncode, 0, ok_wrk.stderr)
+        self.assertEqual(json.loads(ok_wrk.stdout)["harness"], "codex")
+
+        # Strict 1C: reviewer_pool model MUST be rejected for role=worker and role=researcher!
+        bad_wrk = self.run_dispatch(
+            "run", "--role", "worker", "--settings", str(settings),
+            "--provider", "anthropic", "--model", "claude-sonnet-4-6",
+            "--cwd", str(self.work), "--prompt", "Optimize", "--dry-run", "--json",
+        )
+        self.assertEqual(bad_wrk.returncode, 2)
+        self.assertIn("not in approved worker_pool", bad_wrk.stderr)
+
+        bad_res = self.run_dispatch(
+            "run", "--role", "researcher", "--settings", str(settings),
+            "--provider", "anthropic", "--model", "claude-sonnet-4-6",
+            "--cwd", str(self.work), "--prompt", "Profile", "--dry-run", "--json",
+        )
+        self.assertEqual(bad_res.returncode, 2)
+        self.assertIn("not in approved researcher_pool", bad_res.stderr)
+
+        # Missing worker_pool (even when reviewer_pool exists!) MUST NOT fall back to reviewer_pool!
+        rev_only = self.dir / "rev-only.json"
+        rev_only.write_text(json.dumps({
+            "reviewer_pool": [{"provider": "anthropic", "model": "claude-sonnet-4-6", "harness": "pi"}],
+        }))
+        no_fb = self.run_dispatch(
+            "run", "--role", "worker", "--settings", str(rev_only),
+            "--provider", "anthropic", "--model", "claude-sonnet-4-6",
+            "--cwd", str(self.work), "--prompt", "Optimize", "--dry-run", "--json",
+        )
+        self.assertEqual(no_fb.returncode, 2)
+        self.assertIn("has no worker_pool", no_fb.stderr)
+
+    def test_durable_checkpoint_bounded_one_shot_blocked_retry_and_default_settings_pool(self):
+        # 1) Attempt 1 saves partial finding into ASTACK_CHECKPOINT_FILE then hits provider safety filter;
+        #    fresh-session retry #1 receives the filter message + checkpoint contents and finishes cleanly!
+        calls_file = self.dir / "calls.txt"
+        retry_prompt_dump = self.dir / "retry_prompt.txt"
+        _make_stub(
+            self.stub_bin,
+            "codex",
+            f'count=0\n[ -f "{calls_file}" ] && count=$(cat "{calls_file}")\n'
+            f'count=$((count + 1))\necho "$count" > "{calls_file}"\n'
+            'out=""\nprev=""\nfor a in "$@"; do\n  if [ "$prev" = "-o" ]; then out="$a"; fi\n  prev="$a"\ndone\n'
+            'body=$(cat)\n'
+            'if [ "$count" -eq 1 ]; then\n'
+            '  echo "AUDITED: c1:auth.py | PROVEN_REPRO: /tmp/repro_token.sh" >> "$ASTACK_CHECKPOINT_FILE"\n'
+            '  echo "OpenAI error: Your request was flagged for possible cybersecurity risk" >&2\n'
+            '  exit 1\n'
+            'fi\n'
+            f'printf "%s" "$body" > "{retry_prompt_dump}"\n'
+            'msg="VERDICT: BLOCKED: token replay (recovered from checkpoint)\n"\n'
+            'if [ -n "$out" ]; then printf "%s" "$msg" > "$out"; else printf "%s" "$msg"; fi\n',
+        )
+        # Lead sits in its real repo (`amphora/`) and hands reviewer a private clone named `head/`:
+        # auto-allocated checkpoint MUST land under `<ASTACK_HOME>/amphora/reviews/checkpoints/`, NEVER `head/`!
+        lead_repo = self.dir / "amphora"
+        lead_repo.mkdir()
+        private_clone = self.dir / "head"
+        private_clone.mkdir()
+        review_dir = self.dir / "rev-retry"
+        res_ok = self.run_dispatch(
+            "run", "--harness", "codex", "--role", "reviewer", "--vector", "auth-flow",
+            "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(private_clone), "--review-dir", str(review_dir),
+            "--prompt", "Audit auth-flow vector", "--json",
+            caller_cwd=lead_repo,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        data_ok = json.loads(res_ok.stdout)
+        self.assertEqual(data_ok["state"], "finished")
+        self.assertEqual(data_ok["blocked_retries_used"], 1)
+        self.assertEqual(calls_file.read_text().strip(), "2")
+        ckpt_path = Path(data_ok["checkpoint_file"])
+        self.assertTrue(ckpt_path.is_file())
+        self.assertEqual(ckpt_path.parent, (self.dir / "sandbox-astack" / "amphora" / "reviews" / "checkpoints").resolve())
+        self.assertFalse((self.dir / "sandbox-astack" / "head").exists())
+        self.assertRegex(ckpt_path.name, r"^auth-flow_\d{4}_\d{2}_\d{2}_\d{2}_\d{2}\.log$")
+        retry_seen = retry_prompt_dump.read_text(encoding="utf-8")
+        self.assertIn("flagged for possible cybersecurity risk", retry_seen)
+        self.assertIn("Never attempt to evade, bypass, or obfuscate content filters", retry_seen)
+        self.assertIn("AUDITED: c1:auth.py | PROVEN_REPRO: /tmp/repro_token.sh", retry_seen)
+
+        # Also when --review-dir lives under `<ASTACK_HOME>/<project>/reviews/<dt>/`, derive `<project>` from it
+        # even if the caller runs from an unrelated working directory!
+        store_rev_dir = self.dir / "sandbox-astack" / "amphora" / "reviews" / "2026-11-28T20-00-00Z"
+        store_rev_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_caller = self.dir / "unrelated-dir"
+        unrelated_caller.mkdir()
+        res_store_proj = self.run_dispatch(
+            "run", "--harness", "codex", "--role", "reviewer", "--vector", "wal-storage",
+            "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(private_clone), "--review-dir", str(store_rev_dir),
+            "--prompt", "Audit wal-storage", "--dry-run", "--json",
+            caller_cwd=unrelated_caller,
+        )
+        self.assertEqual(res_store_proj.returncode, 0, res_store_proj.stderr)
+        self.assertEqual(
+            Path(json.loads(res_store_proj.stdout)["checkpoint_file"]).parent,
+            (self.dir / "sandbox-astack" / "amphora" / "reviews" / "checkpoints").resolve(),
+        )
+
+        # 2) Persistent provider safety block stops strictly after 1 retry (2 total invocations, never loops!)
+        persist_calls = self.dir / "persist_calls.txt"
+        _make_stub(
+            self.stub_bin,
+            "codex",
+            f'count=0\n[ -f "{persist_calls}" ] && count=$(cat "{persist_calls}")\n'
+            f'count=$((count + 1))\necho "$count" > "{persist_calls}"\n'
+            'echo "PARTIAL_ATOM: c2:wal.rs" >> "$ASTACK_CHECKPOINT_FILE"\n'
+            'echo "OpenAI error: Your request was flagged for possible cybersecurity risk" >&2\n'
+            'exit 1\n',
+        )
+        persist_dir = self.dir / "rev-persist"
+        res_blk = self.run_dispatch(
+            "run", "--harness", "codex", "--role", "reviewer", "--vector", "wal-storage",
+            "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(self.work), "--review-dir", str(persist_dir),
+            "--prompt", "Audit wal-storage", "--json",
+        )
+        self.assertEqual(res_blk.returncode, 1)
+        blk_data = json.loads(res_blk.stdout)
+        self.assertEqual(blk_data["state"], "blocked")
+        self.assertEqual(blk_data["blocked_retries_used"], 1)
+        self.assertEqual(persist_calls.read_text().strip(), "2")
+        self.assertTrue(Path(blk_data["checkpoint_file"]).is_file())
+
+        # 3) --blocked-retries 0 disables retries cleanly (exactly 1 invocation)
+        no_retry_calls = self.dir / "no_retry_calls.txt"
+        _make_stub(
+            self.stub_bin,
+            "codex",
+            f'count=0\n[ -f "{no_retry_calls}" ] && count=$(cat "{no_retry_calls}")\n'
+            f'count=$((count + 1))\necho "$count" > "{no_retry_calls}"\n'
+            'echo "OpenAI error: invalid_prompt" >&2\nexit 1\n',
+        )
+        res_nr = self.run_dispatch(
+            "run", "--harness", "codex", "--role", "reviewer", "--vector", "wal-storage",
+            "--provider", "openai", "--model", "gpt-5.4", "--blocked-retries", "0",
+            "--cwd", str(self.work), "--prompt", "Audit wal-storage", "--json",
+        )
+        self.assertEqual(res_nr.returncode, 1)
+        nr_data = json.loads(res_nr.stdout)
+        self.assertEqual(nr_data["state"], "blocked")
+        self.assertEqual(nr_data["blocked_retries_used"], 0)
+        self.assertEqual(no_retry_calls.read_text().strip(), "1")
+
+        # 4) Default settings.json in XDG_CONFIG_HOME auto-enforces user setup pools even WITHOUT --settings!
+        cfg_dir = self.dir / "xdg-config" / "astack"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "settings.json").write_text(json.dumps({
+            "reviewer_pool": [{"provider": "anthropic", "model": "claude-sonnet-4-6", "harness": "pi"}],
+            "worker_pool": [{"provider": "openai", "model": "gpt-5.4", "harness": "codex"}],
+            "researcher_pool": [{"provider": "google", "model": "gemini-2.5-pro", "harness": "agy"}],
+        }))
+        for cli in ("pi", "agy"):
+            _make_stub(self.stub_bin, cli, "exit 0\n")
+        # Unapproved reviewer model rejected automatically without passing --settings!
+        denied_rev = self.run_dispatch(
+            "run", "--role", "reviewer", "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(self.work), "--prompt", "Review", "--dry-run",
+        )
+        self.assertEqual(denied_rev.returncode, 2)
+        self.assertIn("not in approved reviewer_pool", denied_rev.stderr)
+        # Approved worker model succeeds automatically!
+        ok_wrk = self.run_dispatch(
+            "run", "--role", "worker", "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(self.work), "--prompt", "Optimize", "--dry-run", "--json",
+        )
+        self.assertEqual(ok_wrk.returncode, 0, ok_wrk.stderr)
+
     def test_skills_dir_works_via_symlink_and_install_agents_stamps_skills_dir(self):
         # Verify astack-tools skills-dir works even when called via symlink in ~/.local/bin
         bin_dir = self.dir / "linked-bin"
@@ -630,6 +872,181 @@ class DispatchTest(unittest.TestCase):
         self.assertFalse(doc_data2["claude_settings"]["skill_blocked"])
         self.assertTrue(doc_data2["claude_settings"]["skill_allowed"])
 
+    def test_vorpal_flags_scope_policy_auto_detect_env_preamble_and_receipt_stamping(self):
+        capture_file = self.dir / "vorpal-capture.json"
+        codex_stub = self.stub_bin / "codex"
+        codex_stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            'out = ""\n'
+            "args = sys.argv[1:]\n"
+            "for i, a in enumerate(args):\n"
+            '    if a == "-o" and i + 1 < len(args):\n'
+            "        out = args[i + 1]\n"
+            "body = sys.stdin.read()\n"
+            f'pathlib.Path({str(capture_file)!r}).write_text(json.dumps({{\n'
+            '    "ASTACK_VORPAL_INDEX": os.environ.get("ASTACK_VORPAL_INDEX"),\n'
+            '    "VORPAL_SCOPE_POLICY": os.environ.get("VORPAL_SCOPE_POLICY"),\n'
+            '    "prompt": body,\n'
+            '}), encoding="utf-8")\n'
+            'msg = "VERDICT: CLEAR\\n"\n'
+            "if out:\n"
+            '    pathlib.Path(out).write_text(msg, encoding="utf-8")\n'
+            "else:\n"
+            "    sys.stdout.write(msg)\n",
+            encoding="utf-8",
+        )
+        codex_stub.chmod(0o755)
+
+        # 1) Explicit --vorpal-index and inline JSON --vorpal-scope-policy on `run`
+        idx_dir = self.dir / "custom-index"
+        idx_dir.mkdir()
+        out_md = self.dir / "out" / "vorpal-run.md"
+        state_dir = self.dir / "vorpal-state"
+        res_run = self.run_dispatch(
+            "run", "--harness", "codex", "--provider", "openai", "--model", "gpt-5.4",
+            "--role", "reviewer", "--cwd", str(self.work),
+            "--vorpal-index", str(idx_dir),
+            "--vorpal-scope-policy", '{"within": ["src/"], "except": ["vendor/"]}',
+            "--prompt", "Review auth module",
+            "--out", str(out_md), "--state-dir", str(state_dir), "--json",
+        )
+        self.assertEqual(res_run.returncode, 0, res_run.stderr)
+        run_data = json.loads(res_run.stdout)
+        self.assertEqual(run_data["vorpal_index"], str(idx_dir.resolve()))
+        self.assertTrue(run_data["vorpal_scope_policy_set"])
+
+        cap = json.loads(capture_file.read_text(encoding="utf-8"))
+        self.assertEqual(cap["ASTACK_VORPAL_INDEX"], str(idx_dir.resolve()))
+        self.assertEqual(cap["VORPAL_SCOPE_POLICY"], '{"except":["vendor/"],"within":["src/"]}')
+        vorpal_lines = [ln for ln in cap["prompt"].splitlines() if "ASTACK_VORPAL_INDEX:" in ln]
+        self.assertEqual(len(vorpal_lines), 1)
+        self.assertIn(f"vorpal <cmd> --index {idx_dir.resolve()} --format lean", vorpal_lines[0])
+        self.assertIn(f"vorpal graph callers <symbol> --index {idx_dir.resolve()} --format lean", vorpal_lines[0])
+        self.assertNotIn("vorpal --index", vorpal_lines[0])
+        self.assertIn('{"except":["vendor/"],"within":["src/"]}', vorpal_lines[0])
+
+        receipt = json.loads(out_md.with_suffix(".md.receipt.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["vorpal_index"], str(idx_dir.resolve()))
+        self.assertTrue(receipt["vorpal_scope_policy_set"])
+        st = json.loads(
+            self.run_dispatch("status", "--state-dir", str(state_dir), "--run-id", run_data["run_id"], "--json").stdout
+        )
+        self.assertEqual(st["runs"][0]["vorpal_index"], str(idx_dir.resolve()))
+        self.assertTrue(st["runs"][0]["vorpal_scope_policy_set"])
+
+        # 2) @file policy on `spawn` + `wait` (wrapped {"scope": {...}} format)
+        policy_file = self.dir / "scope-policy.json"
+        policy_file.write_text(json.dumps({"scope": {"within": ["src/"], "exported": True}}), encoding="utf-8")
+        sp = self.run_dispatch(
+            "spawn", "--harness", "codex", "--provider", "openai", "--model", "gpt-5.4",
+            "--role", "worker", "--cwd", str(self.work),
+            "--vorpal-index", str(idx_dir),
+            "--vorpal-scope-policy", f"@{policy_file}",
+            "--prompt", "Implement helper", "--state-dir", str(state_dir), "--json",
+        )
+        self.assertEqual(sp.returncode, 0, sp.stderr)
+        sp_handle = json.loads(sp.stdout)
+        self.assertEqual(sp_handle["vorpal_index"], str(idx_dir.resolve()))
+        self.assertTrue(sp_handle["vorpal_scope_policy_set"])
+        wt = self.run_dispatch(
+            "wait", "--state-dir", str(state_dir), "--run-id", sp_handle["run_id"],
+            "--poll-interval", "0.05", "--timeout", "10", "--json",
+        )
+        self.assertEqual(wt.returncode, 0, wt.stderr)
+        cap_sp = json.loads(capture_file.read_text(encoding="utf-8"))
+        self.assertEqual(cap_sp["VORPAL_SCOPE_POLICY"], '{"scope":{"exported":true,"within":["src/"]}}')
+
+        # 3) Invalid --vorpal-scope-policy (bad JSON, unknown keys, empty scope, wrong types, deferred anchors) fails closed with exit 2
+        non_obj_file = self.dir / "bad-list.json"
+        non_obj_file.write_text("[1, 2, 3]", encoding="utf-8")
+        for bad_policy in (
+            "{not-json",
+            "[1, 2]",
+            '"just-a-string"',
+            "123",
+            f"@{self.dir / 'missing.json'}",
+            f"@{non_obj_file}",
+            '{"allow": ["src/"]}',
+            '{"max_depth": 2}',
+            "{}",
+            '{"scope": {}}',
+            '{"within": []}',
+            '{"within": [""]}',
+            '{"within": 123}',
+            '{"exported": "true"}',
+            '{"scope": {"within": ["src/"]}, "extra": 1}',
+            '{"within": ["@file"]}',
+            '{"within": ["@dir:src"]}',
+            '{"except": ["@package"]}',
+            '{"within": ["@package:auth"]}',
+        ):
+            bad_res = self.run_dispatch(
+                "run", "--harness", "codex", "--provider", "openai", "--model", "gpt-5.4",
+                "--cwd", str(self.work), "--vorpal-scope-policy", bad_policy,
+                "--prompt", "Review", "--dry-run",
+            )
+            self.assertEqual(bad_res.returncode, 2, f"expected exit 2 for {bad_policy!r}; stderr={bad_res.stderr!r}")
+
+        # 4) Auto-detect <cwd>/.vorpal/index ONLY when effective settings.json has vorpal.enabled == True
+        auto_idx = self.work / ".vorpal" / "index"
+        auto_idx.mkdir(parents=True)
+        dry_no_cfg = self.run_dispatch(
+            "run", "--harness", "codex", "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(self.work), "--prompt", "Review", "--dry-run", "--json",
+        )
+        self.assertEqual(dry_no_cfg.returncode, 0, dry_no_cfg.stderr)
+        self.assertIsNone(json.loads(dry_no_cfg.stdout)["vorpal_index"])
+
+        xdg_settings = self.dir / "xdg-config" / "astack" / "settings.json"
+        xdg_settings.parent.mkdir(parents=True, exist_ok=True)
+        xdg_settings.write_text(json.dumps({"vorpal": {"enabled": False}}), encoding="utf-8")
+        dry_disabled = self.run_dispatch(
+            "run", "--harness", "codex", "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(self.work), "--prompt", "Review", "--dry-run", "--json",
+        )
+        self.assertEqual(dry_disabled.returncode, 0, dry_disabled.stderr)
+        self.assertIsNone(json.loads(dry_disabled.stdout)["vorpal_index"])
+
+        xdg_settings.write_text(json.dumps({"vorpal": {"enabled": True}}), encoding="utf-8")
+        res_auto = self.run_dispatch(
+            "run", "--harness", "codex", "--provider", "openai", "--model", "gpt-5.4",
+            "--cwd", str(self.work), "--prompt", "Review auto", "--state-dir", str(state_dir), "--json",
+        )
+        self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+        auto_data = json.loads(res_auto.stdout)
+        self.assertEqual(auto_data["vorpal_index"], str(auto_idx.resolve()))
+        self.assertFalse(auto_data["vorpal_scope_policy_set"])
+        cap_auto = json.loads(capture_file.read_text(encoding="utf-8"))
+        self.assertEqual(cap_auto["ASTACK_VORPAL_INDEX"], str(auto_idx.resolve()))
+        self.assertIsNone(cap_auto["VORPAL_SCOPE_POLICY"])
+        self.assertIn(f"ASTACK_VORPAL_INDEX: {auto_idx.resolve()}", cap_auto["prompt"])
+        self.assertNotIn("vorpal --index", cap_auto["prompt"])
+
+        # 5) `batch` supports both CLI defaults and per-job vorpal_index / vorpal_scope_policy overrides
+        jobs_file = self.dir / "vorpal-batch.json"
+        idx_job2 = self.dir / "job2-index"
+        idx_job2.mkdir()
+        jobs_file.write_text(json.dumps([
+            {"harness": "codex", "provider": "openai", "model": "gpt-5.4", "cwd": str(self.work), "prompt": "Job 1"},
+            {
+                "harness": "codex", "provider": "openai", "model": "gpt-5.4", "cwd": str(self.work), "prompt": "Job 2",
+                "vorpal_index": str(idx_job2), "vorpal_scope_policy": {"within": ["lib/"], "lang": "python"},
+            },
+        ]), encoding="utf-8")
+        bt = self.run_dispatch(
+            "batch", "--jobs-file", str(jobs_file),
+            "--vorpal-index", str(idx_dir),
+            "--vorpal-scope-policy", f"@{policy_file}",
+            "--dry-run", "--json",
+        )
+        self.assertEqual(bt.returncode, 0, bt.stderr)
+        bt_jobs = json.loads(bt.stdout)["jobs"]
+        self.assertEqual(bt_jobs[0]["vorpal_index"], str(idx_dir.resolve()))
+        self.assertTrue(bt_jobs[0]["vorpal_scope_policy_set"])
+        self.assertEqual(bt_jobs[1]["vorpal_index"], str(idx_job2.resolve()))
+        self.assertTrue(bt_jobs[1]["vorpal_scope_policy_set"])
+
 
 class MultiHarnessEvalRunnerTest(unittest.TestCase):
     def setUp(self):
@@ -662,9 +1079,14 @@ class MultiHarnessEvalRunnerTest(unittest.TestCase):
                 # Only the Codex-routable OpenAI pool entry gets a .toml; cross-harness claude does not
                 toml_files = sorted(p.name for p in codex_agents.glob("astack-reviewer*.toml"))
                 self.assertEqual(toml_files, ["astack-reviewer-openai-gpt-5-4-high.toml"])
-                parsed = tomllib.loads((codex_agents / toml_files[0]).read_text())
-                self.assertEqual(parsed["model"], "gpt-5.4")
-                self.assertEqual(parsed["model_reasoning_effort"], "high")
+                toml_raw = (codex_agents / toml_files[0]).read_text()
+                if tomllib is not None:
+                    parsed = tomllib.loads(toml_raw)
+                    self.assertEqual(parsed["model"], "gpt-5.4")
+                    self.assertEqual(parsed["model_reasoning_effort"], "high")
+                else:
+                    self.assertIn('model = "gpt-5.4"', toml_raw)
+                    self.assertIn('model_reasoning_effort = "high"', toml_raw)
             elif harness == "agy":
                 self.assertTrue((ws / ".agents/plugins/astack/plugin.json").is_file())
             elif harness == "cursor":
@@ -896,11 +1318,18 @@ class MultiHarnessEvalRunnerTest(unittest.TestCase):
             "astack-reviewer-openai-gpt-6-2-astra-high.toml",
             "astack-worker.toml",
         ])
-        parsed_rev = tomllib.loads((codex_dir / "astack-reviewer-openai-gpt-6-2-astra-high.toml").read_text())
-        self.assertEqual(parsed_rev["model"], "gpt-6.2-astra")
-        self.assertEqual(parsed_rev["model_reasoning_effort"], "high")
-        self.assertIn("Installed astack skills directory:", parsed_rev["developer_instructions"])
-        self.assertIn(str((ROOT / "skills").resolve()), parsed_rev["developer_instructions"])
+        rev_raw = (codex_dir / "astack-reviewer-openai-gpt-6-2-astra-high.toml").read_text()
+        if tomllib is not None:
+            parsed_rev = tomllib.loads(rev_raw)
+            self.assertEqual(parsed_rev["model"], "gpt-6.2-astra")
+            self.assertEqual(parsed_rev["model_reasoning_effort"], "high")
+            self.assertIn("Installed astack skills directory:", parsed_rev["developer_instructions"])
+            self.assertIn(str((ROOT / "skills").resolve()), parsed_rev["developer_instructions"])
+        else:
+            self.assertIn('model = "gpt-6.2-astra"', rev_raw)
+            self.assertIn('model_reasoning_effort = "high"', rev_raw)
+            self.assertIn("Installed astack skills directory:", rev_raw)
+            self.assertIn(str((ROOT / "skills").resolve()), rev_raw)
 
         # Antigravity, Cursor, Devin, Pi, Claude: all 4 native .md agents installed with harness-native frontmatter
         for h, must_contain in (
@@ -966,7 +1395,9 @@ class MultiHarnessEvalRunnerTest(unittest.TestCase):
             )}
             env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
             env["ASTACK_DISPATCH_STATE_DIR"] = str(state_dir)
+            env["ASTACK_HOME"] = str(self.dir / "sandbox-astack")
             env["XDG_CACHE_HOME"] = str(self.dir / "empty-cache")
+            env["XDG_CONFIG_HOME"] = str(self.dir / "xdg-config")
             env.update(extra)
             return env
 
@@ -1128,6 +1559,8 @@ class MultiHarnessEvalRunnerTest(unittest.TestCase):
             env["PATH"] = f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin"
             env["ASTACK_DISPATCH_STRICT_PATH"] = "1"
             env["ASTACK_DISPATCH_STATE_DIR"] = str(state_dir)
+            env["ASTACK_HOME"] = str(self.dir / "sandbox-astack")
+            env["XDG_CONFIG_HOME"] = str(self.dir / "xdg-config")
             env.update(extra)
             return env
 

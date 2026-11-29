@@ -11,6 +11,7 @@ Find what a change could break beyond its diff before it ships.
 1. **Read the full behavior change:** list everything added, modified, or removed. Include subtle behavioral shifts the diff never spells out.
 2. **Name the core safety assumption:** most risky changes rest on one key invariant (for example, "this only drops already-dead entries"). State it explicitly so you can attack it directly.
 3. **Look past grep,** because reflection, dynamic dispatch, and external consumers never appear in symbol searches. Inspect every indirect seam:
+   - **Code-graph reach** (**vorpal**, optional): MCP `impact(since: "<base>")` defaults to 1-ring callers plus `frontier` (widen with `max_depth: 0`). CLI `vorpal graph impact --since <base>` defaults to `--depth 0` (unbounded, no `frontier`). Check `changes_with` for co-change coupling and `similar` (or edge `similar_to` in `reachable`/`query`) for near-clones needing the fix. Trace `requests`/`notifies` HTTP/event boundaries and MCP `graph(..., mentions: true)` textual refs. Inspect MCP `outsideScopeByDir` for cross-boundary reach (CLI `vorpal graph` emits `outsideScope` count only; CLI `impact` emits neither). Fall back to `rg` and `git` when absent.
    - pinned source of called libraries and callers several hops downstream;
    - dynamic, observability, and CI consumers (reflection, plugins, dashboards, alerts, metrics, pipelines, scripts);
    - lifecycle edges: startup, shutdown, retries, and concurrency;
@@ -25,6 +26,6 @@ Find what a change could break beyond its diff before it ships.
 - what held under real execution;
 - the cheapest check that catches real breakage.
 
-Referenced skills: `safe-to-deploy` (`../safe-to-deploy/SKILL.md`), `technical-writing` (`../technical-writing/SKILL.md`), `prove-it` (`../prove-it/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `vorpal` (`../vorpal/SKILL.md`), `safe-to-deploy` (`../safe-to-deploy/SKILL.md`), `technical-writing` (`../technical-writing/SKILL.md`), `prove-it` (`../prove-it/SKILL.md`). Read any cited skill file before acting when its trigger applies.
 
 <!-- Adapts pstack's blast-radius skill (MIT, Copyright (c) 2026 Lauren Tan). See NOTICE.md. -->

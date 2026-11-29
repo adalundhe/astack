@@ -1,11 +1,11 @@
 ---
 name: astack-setup
-description: "Configure role models, reviewer_pool, autonomy, timers, ~/.astack, PATH links, and optional Python stack. Use for $astack-setup."
+description: "Configure role models, reviewer_pool, autonomy, timers, ~/.astack, PATH, Vorpal, and Python stack. Use for $astack-setup."
 ---
 
 # Setup
 
-Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` links, and automation runtime. Settings live in `~/.config/astack/settings.json` (or `$XDG_CONFIG_HOME/astack/settings.json`).
+Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` links, optional **vorpal**, and automation runtime. Settings live in `~/.config/astack/settings.json` (or `$XDG_CONFIG_HOME/astack/settings.json`).
 
 **Stay fast and in setup mode:**
 
@@ -18,9 +18,9 @@ Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` li
    - If a skills-only loader omitted `bin/`, probe installed harnesses (`claude`, `codex`, `agy`, `antigravity`, `gemini`, `cursor-agent`, `agent`, `cursor`, `devin`, `pi`) and `uv` in one command. Offer to bootstrap `bin/astack-*` into `~/.local/bin` in Round 2.
 2. **Ask** in your reply (or with `request_user_input` in Plan mode), showing current values first:
    Ask all choices up front in **two clean rounds** before writing files or installing packages. Never pick values on the person's behalf or assume a single vendor.
-   - **Round 1 — Agent roles and approved `reviewer_pool`:**
-     - Ask `lead`, `worker`, `researcher`, and `reviewer_pool` together. Build choices from detected harnesses (`claude`, `codex`, `agy`, `gemini`, `cursor`, `devin`, `pi`, or custom CLI) plus **Inherit session** and custom entries. Users may mix providers freely across roles.
-     - For `reviewer_pool`, ask which `{provider, model, effort, harness?}` entries are approved for `review`, `lead`, `go`, and `dagify`. **Tell the person explicitly that this list also decides which vendors/providers see their code.** Propose 4–5 diverse detected models without exposing estimator math.
+   - **Round 1 — Agent roles and approved model pools (`worker_pool`, `researcher_pool`, `reviewer_pool`):**
+     - Ask `lead`, `worker` / `worker_pool`, `researcher` / `researcher_pool`, and `reviewer_pool` together. Build choices from detected harnesses (`claude`, `codex`, `agy`, `gemini`, `cursor`, `devin`, `pi`, or custom CLI) plus **Inherit session** and custom entries. Users may mix providers freely across roles.
+     - For `reviewer_pool`, `worker_pool`, and `researcher_pool`, ask which `{provider, model, effort, harness?}` entries are approved per role. **Tell the person explicitly that each pool decides which vendors/providers see their code.** All pools strictly respect these setup choices and never cross-fall-back. Propose 4–5 diverse models for `reviewer_pool`, plus optional `worker_pool` and `researcher_pool` entries for `clamber` and `swarm-hypothesis`. Omit estimator math.
    - **Round 2 — Autonomy grant, timing, CLI `PATH`, and automation runtime:**
      1. **Autonomy grant (`autonomy`):** choose **`supervised`** (default) vs. **`unattended`** vs. custom `allow`/`deny`. Read-only and dry-run probes are always allowed. Show the default `unattended` `allow` and `deny` lists from Step 4 and let the person toggle any entry.
      2. **Timing:** hard limits for `worker_minutes`, `reviewer_minutes`, `researcher_minutes`, `wind_down_minutes`, and `check_in_minutes` (defaults `60 / 30 / 30 / 5 / 5`).
@@ -28,6 +28,11 @@ Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` li
      4. **`claude` `Skill` permission (only if `claude` is detected and `doctor` shows `Skill` blocked/missing):** ask whether to run `astack-tools enable-claude-skills`.
      5. **Automation stack:** choose **Pure-agentic (`agentic-only`)** vs. **Python stack via `uv`** (`core`, `standard`, or `all`, plus optional extra modules or `--from-github`).
      6. **Venv & Python (only if Python stack is chosen):** default isolated `uv` venv (`~/.local/share/astack/venv` or `%LOCALAPPDATA%\astack\venv`) with Python `>=3.11`, or a custom path/spec.
+     7. **Vorpal code graph (optional):** choose binary, embeddings, encoder, and MCP wiring.
+        - **Binary:** install or upgrade latest release (`astack-tools install-vorpal`), use existing (`>= 0.11.0`), or skip (`rg`/`git` fallback).
+        - **Semantic tier (when enabled):** default `learned` (corpus-trained static embeddings, 0 MB download) or `lexical`.
+        - **Neural encoder (optional when enabled):** `none` (default), `semantic-f16` (~274 MB), or `semantic-f32` (~547 MB) via `vorpal enable`.
+        - **MCP wiring (when enabled):** choose `--mode <projects|per-repo|cli-only>` (optional `--harness <name>`) via `astack-tools vorpal configure-mcp`. Multi-project `--projects` fails on startup with zero enrolled repos; pass `--enroll <path>` or run `vorpal mcp allow <path>`. Use `--mode per-repo --repo <path>` to pin one repo. Supports `claude`, `codex`, `cursor`/`cursor-agent`, `antigravity`/`agy`, `gemini`, `devin`, and `pi`.
 3. **Validate.** Require positive integers (`wind_down_minutes < min(worker_minutes, reviewer_minutes, researcher_minutes)`), non-empty `provider`/`model` strings on explicit entries, disjoint `autonomy.allow`/`deny`, and a valid automation choice. Re-ask only what is invalid.
 4. **Write `settings.json` and initialize `~/.astack`.**
    Create parent directories if needed and omit fields left on session default. Convert any retired `roles.reviewer` entry into `reviewer_pool` and remove `roles.reviewer`:
@@ -44,6 +49,13 @@ Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` li
        "worker": {"provider": "<provider>", "model": "<model>", "effort": "<effort>"},
        "researcher": {"provider": "<provider>", "model": "<model>", "effort": "<effort>"}
      },
+     "worker_pool": [
+       {"provider": "<provider-1>", "model": "<model-1>", "effort": "<effort-1>"},
+       {"provider": "<provider-2>", "model": "<model-2>", "effort": "<effort-2>"}
+     ],
+     "researcher_pool": [
+       {"provider": "<provider-1>", "model": "<model-1>", "effort": "<effort-1>"}
+     ],
      "reviewer_pool": [
        {"provider": "<provider-1>", "model": "<model-1>", "effort": "<effort-1>"},
        {"provider": "<provider-2>", "model": "<model-2>", "effort": "<effort-2>"}
@@ -74,19 +86,30 @@ Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` li
        "mode": "<agentic-only|python-stack>",
        "profile": "<core|standard|all>",
        "venv": "<~/.local/share/astack/venv>"
+     },
+     "vorpal": {
+       "enabled": true,
+       "binary": "~/.local/bin/vorpal",
+       "mcp_mode": "projects",
+       "mcp_profile": "full",
+       "semantic_tier": "learned",
+       "neural_encoder": "none"
      }
    }
    ```
 
-   For the defaults: under `supervised`, set `"mode": "supervised"` and `"allow": []` (keeping `"deny"`). Under `agentic-only`, write `"automation": {"mode": "agentic-only"}` and omit `"profile"`/`"venv"`.
+   For the defaults: under `supervised`, set `"mode": "supervised"` and `"allow": []` (keeping `"deny"`). Under `agentic-only`, write `"automation": {"mode": "agentic-only"}` and omit `"profile"`/`"venv"`. When Vorpal is skipped, write `"vorpal": {"enabled": false}`.
 
    Initialize `~/.astack` (`$HOME/.astack` on macOS/Linux; `%USERPROFILE%\.astack` on Windows) with `<astack-tools> init-home`. If `astack-tools` is absent, create `$HOME/.astack` (`0700` on POSIX) or `%USERPROFILE%\.astack` directly—never store lessons inside a git repo.
 5. **Install the agents.** Run `astack-tools install-agents --harness codex` to install configured `roles.{lead,worker,researcher}` into `$CODEX_HOME/agents/` and **one reviewer agent `.toml` per Codex-routable model in `reviewer_pool`** as `$CODEX_HOME/agents/astack-reviewer-<slug>.toml` (or `astack-reviewer.toml` if empty). Run `astack-dispatch check-pool --host codex`; cross-harness models (`claude`, `agy`, `cursor-agent`/`agent`, `devin`, `pi`, `gemini`, custom CLI) dispatch via `astack-dispatch`. Report any unreachable model instead of letting `review` substitute another, and ask the person to trust astack hooks in `/hooks` if marked untrusted.
    - If the person chose `PATH` links, run `<astack-tools> link-bin` (or `--copy`) before Step 6.
    - If `bin/` was omitted and they chose bootstrap, download the `adalundhe/astack` tarball into a temp dir, copy `bin/astack-*` and `lib/` into `~/.local/bin` (`_astack_lib/`), then run `astack-dispatch check-pool`.
    - If they enabled `claude` `Skill` permissions, run `<astack-tools> enable-claude-skills`.
+   - If Vorpal is enabled, run `<astack-tools> install-vorpal` (add `--enable-encoder <semantic-f16|semantic-f32>` if chosen). Then wire MCP via `<astack-tools> vorpal configure-mcp --mode projects --enroll <repo>` (or `vorpal mcp allow <repo>` per repo), `--mode per-repo --repo <repo>`, or `--mode cli-only`, adding `--harness <name>` as chosen.
 6. **Provision the `uv` Python environment (only if chosen).**
    - If `uv` is missing, ask before installing `uv` or use an existing Python `>=3.11` via `--python`.
    - Run `<astack-tools> install --profile <choice>` (with `--modules`, `--venv`, `--python`, or `--from-github` as chosen). If `astack-tools` is absent, run `uv python find '>=3.11'`, `uv venv`, and `uv pip install` directly.
    - Show how to run the venv (`astack-tools python <script.py>`, `astack-tools werkflow ...`, or `astack-tools env`).
-7. **Confirm** in one short summary: saved roles, `reviewer_pool` (noting unreachable models), autonomy grant, timing, settings path, `~/.astack` status, `PATH` links, and automation mode. Note that changes apply on the next run.
+7. **Confirm** in one short summary: saved roles, `worker_pool`, `researcher_pool`, `reviewer_pool`, autonomy, timing, settings path, `~/.astack`, `PATH` links, Vorpal, and automation. Note unreachable models via `astack-dispatch check-pool --role all`. Changes apply on the next run.
+
+Referenced skills: `vorpal` (`../vorpal/SKILL.md`). Read any cited skill file before acting when its trigger applies.

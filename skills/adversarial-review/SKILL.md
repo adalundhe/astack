@@ -14,6 +14,7 @@ Reviewers never edit code or apply candidate fixes themselves, because authors t
    - **Never ask drive-by questions** (*"Is X guaranteed?"*, *"Was Y intentional?"*) when code, git log, PR threads, docs, or running it already answer them. Surface an unresolved gap only when nothing settles it, stating what you checked and what decision is needed.
 2. **Run it for real and save verifiable evidence (`prove-it`).** Use local dev or an approved environment in your brief—never production. Save review artifacts per `prove-it` in your review bundle, and standalone repros in your repro folder (scrubbed per `no-leaked-secrets`). Cite exact paths so every claim and `CLEAR` verdict is verifiable.
 3. **Judge in context (`blast-radius`).** Focus on your assigned vector while keeping the whole diff in view. Report any proven bug outside your vector too, naming its root-cause vector. Skip issues already handled by surrounding systems.
+   - **Code-graph checks** (**vorpal**, optional): check CLI `coverage` or MCP `health` first; damaged parses mean unknown edges, not zero callers. Scope `callers`/`search` with `--changed-since` and `--within <vector>`. Audit cross-boundary reach via MCP `outsideScopeByDir` (CLI `vorpal graph` emits `outsideScope` count only; CLI `impact` emits neither). Trace `data_flow`, `implementors`, `similar` (edge `similar_to` in `reachable`/`query`) for clone bugs, and MCP `why` for direct edge/absence evidence. Fall back to `rg` and `git` when absent.
 4. **Cross-check for contradictions and state them plainly.** Compare code against the PR description, commits, linked issues, ADRs, docs, tests, and PR comments. Name **both sides** of every contradiction and the concrete fix. Never soften a proven defect into a polite question.
    - NOT: `"69a34f1 says tools-useast1-prod was bootstrapped."`
    - YES: `"README.md:42 says tools-useast1-prod is not bootstrapped, but commit 69a34f1 says it was. Update README.md or verify cluster state."`
@@ -64,7 +65,7 @@ Reviewers never edit code or apply candidate fixes themselves, because authors t
 
     Blockers (`P0–P2`) require local proof. Keep `P3–P5` findings under Suggestions or Nits so minor issues never block landing.
 
-**Reply (internal-only to Lead):** put `VECTOR`, `MODEL`, and `EVIDENCE BUNDLE` at the top, followed by `BLOCKING` (`P0–P2`), `SUGGESTIONS` (`P3–P4`), `NITS` (`P4–P5`), and what held. For each finding, include:
+**Reply (internal-only to Lead):** put `VECTOR`, `MODEL`, and `EVIDENCE BUNDLE` at the top, followed by `BLOCKING` (`P0–P2`), `SUGGESTIONS` (`P3–P4`), `NITS` (`P4–P5`), `HELD`, `AUDITED`, `UNAUDITED`, and `COULD NOT TEST`. List every commit or file atom you actually audited vs. skipped before wind-down. In `discovery` mode, skip already-proven blockers named in your brief and focus on net-new defects and unread atoms. For each finding, include:
 - `[P0]`–`[P5]` tag, what is wrong (both sides of any contradiction), and user impact;
 - exact repro or citation plus saved evidence paths;
 - recommended fix, internal `[rule: <name>]` tag, and root-cause vector if outside yours.

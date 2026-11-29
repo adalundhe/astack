@@ -404,7 +404,7 @@ class BuildTest(unittest.TestCase):
     def test_the_scripts_are_executable_in_every_package(self):
         for tool in ("claude-code", "cursor", "codex", "antigravity", "portable"):
             for script in (
-                "astack-check-gates", "astack-decisions", "astack-dispatch", "astack-review-ledger",
+                "astack-check-gates", "astack-clamber-ledger", "astack-decisions", "astack-dispatch", "astack-review-ledger",
                 "astack-stamp", "astack-stamp-hook", "astack-statechart", "astack-status",
                 "astack-tools", "astack-verify-merge",
                 "astack-watch-pr", "astack-watch-github", "astack-watch-gitlab", "astack-watch-bitbucket",
@@ -413,6 +413,10 @@ class BuildTest(unittest.TestCase):
             ):
                 self.assertTrue((HARNESS / tool / "bin" / script).stat().st_mode & 0o111, f"{tool}/{script}")
             for mod in (
+                "astack_clamber/__init__.py",
+                "astack_clamber/stats.py",
+                "astack_clamber/engine.py",
+                "astack_clamber/format.py",
                 "astack_ledger/__init__.py",
                 "astack_ledger/risk.py",
                 "astack_ledger/capture.py",
@@ -435,7 +439,7 @@ class BuildTest(unittest.TestCase):
                 "astack_tickets/adapters/linear.py",
             ):
                 self.assertTrue((HARNESS / tool / "lib" / mod).is_file(), f"{tool}/lib/{mod} missing")
-            for thin_cli in ("astack-review-ledger", "astack-watch-tickets", "astack-statechart"):
+            for thin_cli in ("astack-review-ledger", "astack-clamber-ledger", "astack-watch-tickets", "astack-statechart"):
                 help_res = subprocess.run(
                     [sys.executable, "-B", str(HARNESS / tool / "bin" / thin_cli), "--help"],
                     capture_output=True, text=True,
@@ -1175,6 +1179,87 @@ class BuildTest(unittest.TestCase):
         self.assertIn("`D` (30–49)", res_md)
         self.assertNotIn("55–69", res_md)
         self.assertNotIn("30–54", res_md)
+
+    def test_vorpal_single_source_and_structural_guards(self):
+        # Single source of truth for Vorpal URL: owned by skills/vorpal/SKILL.md and README.md only
+        vorpal_url = "https://github.com/hyper-light/vorpal"
+        vorpal_skill = (ROOT / "skills/vorpal/SKILL.md").read_text()
+        self.assertIn(vorpal_url, vorpal_skill)
+        self.assertIn(vorpal_url, (ROOT / "README.md").read_text())
+        for p in list((ROOT / "skills").rglob("*.md")) + list((ROOT / "agents").glob("*.md")):
+            if p == ROOT / "skills/vorpal/SKILL.md":
+                continue
+            self.assertNotIn(
+                vorpal_url,
+                p.read_text(),
+                f"{p.relative_to(ROOT)} duplicates Vorpal URL (belongs only in skills/vorpal/SKILL.md and README.md)",
+            )
+
+        for token in (
+            "install-vorpal",
+            "learned",
+            "semantic-f16",
+            "VORPAL_SCOPE_POLICY",
+            "outsideScopeByDir",
+            "mentions: true",
+            "--format lean",
+            "`rg`",
+            "`git`",
+            "fallback",
+        ):
+            self.assertIn(token, vorpal_skill, f"skills/vorpal/SKILL.md missing {token!r}")
+
+        stale_margin_field = "outside" + "ByDir"
+        for p in (
+            list((ROOT / "skills").rglob("*.md"))
+            + list((ROOT / "agents").glob("*.md"))
+            + list((ROOT / "evals").rglob("*.md"))
+            + [ROOT / "README.md"]
+        ):
+            self.assertNotIn(
+                stale_margin_field,
+                p.read_text(),
+                f"{p.relative_to(ROOT)} uses stale field name {stale_margin_field} (must be outsideScopeByDir)",
+            )
+
+        setup_skill = (ROOT / "skills/setup/SKILL.md").read_text()
+        for token in (
+            "install-vorpal",
+            "configure-mcp",
+            "learned",
+            "semantic-f16",
+            "--projects",
+            "claude",
+            "codex",
+            "cursor",
+            "antigravity",
+            "gemini",
+            "devin",
+            "pi",
+        ):
+            self.assertIn(token, setup_skill, f"skills/setup/SKILL.md missing {token!r}")
+
+        for vpath in (
+            "skills/blast-radius/SKILL.md",
+            "skills/review/SKILL.md",
+            "skills/adversarial-review/SKILL.md",
+            "skills/risk-modeling/SKILL.md",
+            "skills/how-it-works/SKILL.md",
+            "skills/rtfm/SKILL.md",
+            "skills/analyze-environment/SKILL.md",
+            "skills/bugbash/SKILL.md",
+            "skills/find-it/SKILL.md",
+            "skills/yagni/SKILL.md",
+            "skills/make-it-stick/SKILL.md",
+            "skills/dagify/SKILL.md",
+            "skills/rearchitect/SKILL.md",
+            "skills/modularize/SKILL.md",
+            "skills/unland/SKILL.md",
+            "skills/cross-repo/SKILL.md",
+            "skills/lead/SKILL.md",
+            "agents/lead.md",
+        ):
+            self.assertIn("**vorpal**", (ROOT / vpath).read_text(), f"{vpath} missing **vorpal** reference")
 
 
 if __name__ == "__main__":

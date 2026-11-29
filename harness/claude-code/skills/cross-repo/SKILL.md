@@ -11,6 +11,7 @@ Coordinate changes spanning multiple repositories or multi-stage deploy trains f
 ## 1. Map repositories, lessons, and handoffs
 
 1. **Discover touched repos and access paths** with `astack:researcher` (**lookup**, `rtfm`, `analyze-environment`). Check `~/.astack/*/lessons/*/LESSON.md` first (`related_projects`, `keywords`) for related repos and past traps. Record paths, remotes, review rules, and platform contexts in `<program>/TOOLS.md`. Note each immutable downstream output (merge SHA, tag, resource ID, or image digest).
+   - When **vorpal** is available, run multi-project `vorpal mcp --projects` with `project: "<name>"`. Trace cross-repo consumers, routes, and shared contracts. Fall back to `rg` and `git` across clones when absent.
 2. **Store the release train in `<program>/release.json`** using `astack-release`. Run `astack-release --help` for step schema fields (`kind`, `phase`, `depends_on`, outputs, and verification/rollback hooks).
 
 ## 2. Plan one ordered cross-repo graph
@@ -36,4 +37,4 @@ Once the train finishes or rolls back, run **lookback** into `~/.astack/<project
 
 **Done when:** every step reaches `done` in dependency order (with `astack-release verify --run` passing on every step that defines `verify_cmd`), `<program>/RELEASE.md` has the Mermaid graph and rollback plan, and **lookback** recorded the lesson.
 
-Referenced skills: `lookup` (`${CLAUDE_SKILL_DIR}/../lookup/SKILL.md`), `review` (`${CLAUDE_SKILL_DIR}/../review/SKILL.md`), `lead` (`${CLAUDE_SKILL_DIR}/../lead/SKILL.md`), `slates` (`${CLAUDE_SKILL_DIR}/../slates/SKILL.md`), `lookback` (`${CLAUDE_SKILL_DIR}/../lookback/SKILL.md`), `make-it-stick` (`${CLAUDE_SKILL_DIR}/../make-it-stick/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `lookup` (`${CLAUDE_SKILL_DIR}/../lookup/SKILL.md`), `vorpal` (`${CLAUDE_SKILL_DIR}/../vorpal/SKILL.md`), `review` (`${CLAUDE_SKILL_DIR}/../review/SKILL.md`), `lead` (`${CLAUDE_SKILL_DIR}/../lead/SKILL.md`), `slates` (`${CLAUDE_SKILL_DIR}/../slates/SKILL.md`), `lookback` (`${CLAUDE_SKILL_DIR}/../lookback/SKILL.md`), `make-it-stick` (`${CLAUDE_SKILL_DIR}/../make-it-stick/SKILL.md`). Read any cited skill file before acting when its trigger applies.

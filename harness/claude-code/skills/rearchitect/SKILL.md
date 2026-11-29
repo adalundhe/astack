@@ -19,6 +19,7 @@ Read-only Researchers stop at Step 7 and hand ranked cards in `~/.cache/astack/<
    - logic extracted only for unit tests while bugs hide in caller wiring;
    - modules reaching into each other's internals;
    - code hard to test through its public interface, or untested.
+   - **Code-graph coupling** (**vorpal**, optional): inspect `architecture` hubs and `changes_with` co-change clusters. Run openCypher `query` for dependency cycles and cross-module edges. Fall back to `rg` and `git` when absent.
 3. **Apply the deletion test** to shallow layers. Keep a removal only if it consolidates complexity into one place rather than shifting it.
 4. **Write a card per candidate.** List touched files, concrete friction, the plain fix, and expected payoff. Add a before-and-after diagram (**show-the-states** when behavior changes) and rate strength (`strong`, `worth exploring`, `speculative`).
 5. **Sanity-check each proposal** against `no-bolt-ons`, `yagni`, and `minimize-state-stores`. Add an interface only for a second real implementation or system boundary, not speculative reuse. Benchmark any performance claim (`benchmarking`).
@@ -35,6 +36,6 @@ Lead never codes before recording the decision and planning the DAG.
 
 **Done when:** ranked cards exist in `~/.cache/astack/<program>/`; for execution, the AD is recorded, the `dagify` plan passes review, and workers land green steps.
 
-Referenced skills: `lookup` (`${CLAUDE_SKILL_DIR}/../lookup/SKILL.md`), `rtfm` (`${CLAUDE_SKILL_DIR}/../rtfm/SKILL.md`), `how-it-works` (`${CLAUDE_SKILL_DIR}/../how-it-works/SKILL.md`), `show-the-states` (`${CLAUDE_SKILL_DIR}/../show-the-states/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `lookup` (`${CLAUDE_SKILL_DIR}/../lookup/SKILL.md`), `rtfm` (`${CLAUDE_SKILL_DIR}/../rtfm/SKILL.md`), `how-it-works` (`${CLAUDE_SKILL_DIR}/../how-it-works/SKILL.md`), `vorpal` (`${CLAUDE_SKILL_DIR}/../vorpal/SKILL.md`), `show-the-states` (`${CLAUDE_SKILL_DIR}/../show-the-states/SKILL.md`). Read any cited skill file before acting when its trigger applies.
 
 <!-- Adapts the improve-codebase-architecture skill of mattpocock/skills (MIT, Copyright (c) 2026 Matt Pocock). See NOTICE.md. -->

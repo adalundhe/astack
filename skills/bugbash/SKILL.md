@@ -31,7 +31,7 @@ Collect the report and all linked issues, PRs, docs, logs, traces, metrics, or s
   - history, config, and environment bisection;
   - runtime profiling, tracing, and telemetry.
 
-Instruct every investigator to follow **find-it** in order: replicate from real data, **shrink the repro first**, then prove the root cause. Give each investigator a project repro folder (`astack-tools repros path`) and review bundle (`astack-tools reviews path`) for standalone repros and runtime artifacts. Require minimal fix proposals with `blast-radius`.
+Instruct every investigator to follow **find-it** in order: replicate from real data, **shrink the repro first**, then prove the root cause. Give each investigator a project repro folder (`astack-tools repros path`) and review bundle (`astack-tools reviews path`) for standalone repros and runtime artifacts. Require minimal fix proposals with `blast-radius`. When **vorpal** is installed, pass `ASTACK_VORPAL_INDEX` via `--vorpal-index`. Investigators use `text_search` (enclosing symbol or single-`symbol` span), `reachable`, `data_flow`, and `observed` traces. Check graph verb/MCP relation `similar` (or edge `similar_to` in `reachable --relations similar_to` / `query`) for duplicate bug sites. Fall back to `rg` and `git` when absent.
 
 ## 3. Converge via peer **challenge** (when multiple vectors ran)
 

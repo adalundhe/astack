@@ -19,6 +19,7 @@ Inspect target-branch history (`git log --first-parent`, `git show --stat`, `git
 - **Rebase or fast-forward merge (multiple mainline commits):** prove the exact contiguous mainline range `<oldest>^..<newest>` from history. Revert in reverse order (`git revert --no-commit <oldest>^..<newest>`).
 - **Unknown or ambiguous range:** **stop immediately and escalate.** Never guess start/end SHAs or revert a partial slice.
 - **Cherry-picks or release branches:** trace every branch carrying the change (`blast-radius`). Plan one revert per branch.
+- **Downstream dependents** (**vorpal**, optional): run `impact --since <rev>~1` and `changes_with` before reverting. Fall back to `rg` and `git` when absent.
 
 ## 2. Verify how it deployed and what state moved
 

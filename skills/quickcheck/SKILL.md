@@ -40,7 +40,7 @@ Cut context-blind false flags before judging code.
 
 ## 3. Reviewer rules: real blockers only, zero noise
 
-1. **Read surrounding docs, code, tooling, and environment first (**rtfm**).** Verify how local tools, build scripts, and documented conventions actually work before flagging anything.
+1. **Read surrounding docs, code, tooling, and environment first (**rtfm**).** Verify how local tools, build scripts, and documented conventions actually work before flagging anything. When **vorpal** is installed, check `coverage` first. Run CLI `vorpal graph impact --since <ref> --format lean` (CLI `impact` ignores `--changed-since` and `--within`). Use `--changed-since` and `--within` on `callers`, `search`, and other verbs. Fall back to `rg` and `git` when absent.
 2. **Raise only real blockers (`P0–P2`)** against:
    - known architectural choices and tradeoffs,
    - known issues or regressions, or

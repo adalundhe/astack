@@ -17,6 +17,7 @@ Decompose work top-down into nested components. Build, review, and merge bottom-
    - **Stopping criterion:** the smallest verifiable, testable, documentable unit deliverable fast on its own (a class, pure function, UI control, or single IaC module).
    - **Don't over-split.** Stop when another split creates code that cannot stand, test, or document alone.
 3. **Define contracts before building.** Every parent sets interfaces, data shapes, and disjoint writable paths (**data-structures-first**). Put shared types or schemas in a **Wave 0 foundation leaf** that lands first, because siblings drift without a frozen contract.
+   - When **vorpal** is available, derive bottom-up waves from `architecture`, `importers`, and `reachable`. Pin `VORPAL_SCOPE_POLICY` per lane. Fall back to `rg` and `git` when absent.
 4. **Write and review the tree.** Save a Mermaid diagram and one self-contained task spec per node in the program folder. Audit the tree with `astack:reviewer` (**review**) for completeness, tight leaves, disjoint paths, and reachable contracts before Wave 0 starts.
 
 ## 2. Build, review, and merge bottom-up in waves
@@ -43,4 +44,4 @@ Once the root clears review, run **squish** to consolidate noisy commits or per-
 
 **Done when:** the root clears vectored **review** and end-to-end tests, history is squished if needed, docs match, and **lookback** is logged.
 
-Referenced skills: `dagify` (`${CLAUDE_SKILL_DIR}/../dagify/SKILL.md`), `data-structures-first` (`${CLAUDE_SKILL_DIR}/../data-structures-first/SKILL.md`), `review` (`${CLAUDE_SKILL_DIR}/../review/SKILL.md`), `lead` (`${CLAUDE_SKILL_DIR}/../lead/SKILL.md`), `slates` (`${CLAUDE_SKILL_DIR}/../slates/SKILL.md`), `technical-writing` (`${CLAUDE_SKILL_DIR}/../technical-writing/SKILL.md`), `squish` (`${CLAUDE_SKILL_DIR}/../squish/SKILL.md`), `lookback` (`${CLAUDE_SKILL_DIR}/../lookback/SKILL.md`), `make-it-stick` (`${CLAUDE_SKILL_DIR}/../make-it-stick/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `dagify` (`${CLAUDE_SKILL_DIR}/../dagify/SKILL.md`), `data-structures-first` (`${CLAUDE_SKILL_DIR}/../data-structures-first/SKILL.md`), `vorpal` (`${CLAUDE_SKILL_DIR}/../vorpal/SKILL.md`), `review` (`${CLAUDE_SKILL_DIR}/../review/SKILL.md`), `lead` (`${CLAUDE_SKILL_DIR}/../lead/SKILL.md`), `slates` (`${CLAUDE_SKILL_DIR}/../slates/SKILL.md`), `technical-writing` (`${CLAUDE_SKILL_DIR}/../technical-writing/SKILL.md`), `squish` (`${CLAUDE_SKILL_DIR}/../squish/SKILL.md`), `lookback` (`${CLAUDE_SKILL_DIR}/../lookback/SKILL.md`), `make-it-stick` (`${CLAUDE_SKILL_DIR}/../make-it-stick/SKILL.md`). Read any cited skill file before acting when its trigger applies.

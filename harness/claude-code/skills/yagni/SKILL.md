@@ -12,7 +12,7 @@ Build only what current callers need and keep one path per job, because speculat
 
 1. **Migrate and delete together:** when replacing a path, update every caller and delete the old code in the same change. Nothing new may depend on a deprecated path.
 2. **Update tests to the new contract:** migrate relevant tests and delete tests that only pinned retired behavior.
-3. **Check every consumer before deleting:** audit code, config, scripts, docs, other repos, wire formats, and stored data (**blast-radius**). Breaking external consumers is the person's call (**decisions-in-plain-words**).
+3. **Check every consumer before deleting:** audit code, config, scripts, docs, other repos, wire formats, and stored data (**blast-radius**). Breaking external consumers is the person's call (**decisions-in-plain-words**). When **vorpal** is available, run CLI `vorpal graph dead --exported --no-tests` or MCP `dead_code(exported: true, exclude_tests: true)`. Pass `mentions: true` on MCP `graph` (not `dead_code` or CLI) to confirm zero unlinked references before deleting legacy paths. Use `vorpal run` or `scan --index` for audited callsite migrations. Fall back to `rg` and `git` when absent.
 4. **Verify clean cutover:** run all consumer tests and confirm the old scenario runs cleanly on the new path.
 
 ## Watch for
@@ -34,6 +34,6 @@ Build only what current callers need and keep one path per job, because speculat
 
 **Showing it:** grep confirms zero live callers of retired paths and all consumer tests pass on the single remaining path.
 
-Referenced skills: `blast-radius` (`${CLAUDE_SKILL_DIR}/../blast-radius/SKILL.md`), `decisions-in-plain-words` (`${CLAUDE_SKILL_DIR}/../decisions-in-plain-words/SKILL.md`), `safe-to-deploy` (`${CLAUDE_SKILL_DIR}/../safe-to-deploy/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `blast-radius` (`${CLAUDE_SKILL_DIR}/../blast-radius/SKILL.md`), `decisions-in-plain-words` (`${CLAUDE_SKILL_DIR}/../decisions-in-plain-words/SKILL.md`), `vorpal` (`${CLAUDE_SKILL_DIR}/../vorpal/SKILL.md`), `safe-to-deploy` (`${CLAUDE_SKILL_DIR}/../safe-to-deploy/SKILL.md`). Read any cited skill file before acting when its trigger applies.
 
 <!-- Adapts pstack's migrate-callers-then-delete-legacy-apis principle (MIT, Copyright (c) 2026 Lauren Tan). See NOTICE.md. -->

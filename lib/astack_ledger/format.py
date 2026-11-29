@@ -64,12 +64,13 @@ def format_markdown(result: dict[str, Any]) -> str:
     lines.append("")
 
     if result.get("vectors"):
-        lines.append("| Vector | Risk | Share | Residual | Reviews | Blockers | Action | Reason |")
-        lines.append("|---|---:|---:|---|---:|---:|---|---|")
+        lines.append("| Vector | Risk | Share | Residual | Cov | Reviews | Blockers | Action | Reason |")
+        lines.append("|---|---:|---:|---|---:|---:|---:|---|---|")
         for v in result["vectors"]:
             res_s = _fmt_residual(v.get("residual_risk"), v.get("residual_risk_bracket"))
+            cov_s = f"{round(float(v.get('atom_coverage', 1.0)) * 100):.0f}%"
             lines.append(
-                f"| {v['name']} | {v['risk']:.4f} | {v['share']:.4f} | {res_s} | "
+                f"| {v['name']} | {v['risk']:.4f} | {v['share']:.4f} | {res_s} | {cov_s} | "
                 f"{v['reviewers_completed']} | {v['observed_blockers']} | {v['action']} | {v['reason']} |"
             )
         lines.append("")
@@ -77,6 +78,12 @@ def format_markdown(result: dict[str, Any]) -> str:
     if result.get("next_actions"):
         lines.append("## Next Actions")
         for act in result["next_actions"]:
+            lines.append(f"- {act}")
+        lines.append("")
+
+    if result.get("advisory_actions"):
+        lines.append("## Advisory Actions")
+        for act in result["advisory_actions"]:
             lines.append(f"- {act}")
         lines.append("")
 

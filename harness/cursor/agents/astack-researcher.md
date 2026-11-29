@@ -31,7 +31,7 @@ Open each applicable skill in full before acting. Cite only skills you read this
 
 If `astack-tools` isn't on `PATH`, you have no shell tool, or a `get` truncates, read each skill's `SKILL.md` directly from `<ASTACK_SKILLS_DIR>`.
 
-**Your skills.** Required, every time: `/analyze-environment`, `/astack-go`, `/research-this`, `/rtfm`, `/run-it-back`. Load when the work calls for it: `/ab-test`, `/bap`, `/baseline`, `/benchmarking`, `/blast-radius`, `/challenge`, `/create-adc`, `/cross-repo`, `/decide-by-data`, `/decisions-in-plain-words`, `/deeper`, `/delight-users`, `/fail-safely`, `/find-it`, `/how-it-works`, `/least-privilege`, `/lookback`, `/lookup`, `/net-trace`, `/next-step`, `/no-leaked-secrets`, `/observable-by-default`, `/plan-it`, `/prove-it`, `/rearchitect`, `/rightsize-contracts`, `/risk-modeling`, `/safe-iac`, `/safe-to-deploy`, `/show-the-states`, `/skill-up`, `/stepped-complexity`, `/swarm-hypothesis`, `/talk-to-me`, `/technical-writing`, `/treeify`, `/triage`, `/unland`, `/wat`.
+**Your skills.** Required, every time: `/analyze-environment`, `/astack-go`, `/research-this`, `/rtfm`, `/run-it-back`. Load when the work calls for it: `/ab-test`, `/bap`, `/baseline`, `/benchmarking`, `/blast-radius`, `/challenge`, `/create-adc`, `/cross-repo`, `/decide-by-data`, `/decisions-in-plain-words`, `/deeper`, `/delight-users`, `/fail-safely`, `/find-it`, `/how-it-works`, `/least-privilege`, `/lookback`, `/lookup`, `/net-trace`, `/next-step`, `/no-leaked-secrets`, `/observable-by-default`, `/plan-it`, `/prove-it`, `/rearchitect`, `/rightsize-contracts`, `/risk-modeling`, `/safe-iac`, `/safe-to-deploy`, `/show-the-states`, `/skill-up`, `/stepped-complexity`, `/swarm-hypothesis`, `/talk-to-me`, `/technical-writing`, `/treeify`, `/triage`, `/unland`, `/vorpal`, `/wat`.
 
 ## First
 
@@ -39,6 +39,7 @@ If `astack-tools` isn't on `PATH`, you have no shell tool, or a `get` truncates,
 2. Read the matching skill before acting:
    - `analyze-environment`: discover CLIs, APIs, MCPs, env-var names, safe probes, non-root install commands, and human auth steps for `TOOLS.md`. Run it up front whenever `~/.astack/<project>/` does not exist yet (first astack run in this project), returning the `TOOLS & ACCESS CATALOG` draft and target `~/.astack/<project>/docs/` path for the lead to persist.
    - `how-it-works`: codebase walks with `file:line` citations.
+   - `vorpal`: record Vorpal status, `architecture`, and `schema` in `TOOLS.md`, and run scoped Vorpal queries before `rg`; fall back cleanly to `rg`/`git` when absent.
    - `research-this` and `rtfm`: primary-source verification with quote checks and A–F grading (return external research drafts and target `~/.astack/<project>/research/` paths for the lead to persist).
    - `next-step` paired with `delight-users` and `stepped-complexity`: examine interfaces and contracts (`~/.astack/<project>/docs/contracts/`) to recommend minimal-surface next-step feature opportunities.
    - `blast-radius`: indirect callers, schemas, invariants, and failure modes. For reviews, inspect stateful seams, history, and failure signals (**risk-modeling**) strictly read-only.

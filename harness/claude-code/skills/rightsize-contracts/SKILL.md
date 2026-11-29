@@ -24,6 +24,7 @@ Trace every catalogued touchpoint against tests, documentation, examples, logs a
 
 - Cite exact `file:line` contract definitions alongside the real use cases they serve.
 - Flag orphaned, duplicated, or undocumented touchpoints explicitly.
+- When **vorpal** is available, audit public surface via MCP `graph` (`callers`/`refs`/`importers`) with `scope: {exported: true}` (CLI `--exported` only works on `vorpal graph dead`). Check MCP `graph(..., mentions: true)` for unused or over-broad exports. Fall back to `rg` and `git` when absent.
 
 ## 3. Order use cases on the stepped-complexity ladder
 
@@ -54,4 +55,4 @@ Ground every recommendation in observed files and mapped tiers, never vague comp
 
 **Done when:** contracts are catalogued under `$HOME/.astack/<project_name>/docs/contracts/` (or drafted for the lead), mapped to ordered complexity tiers, and backed by evidenced interface-reduction recommendations.
 
-Referenced skills: `stepped-complexity` (`${CLAUDE_SKILL_DIR}/../stepped-complexity/SKILL.md`), `adversarial-review` (`${CLAUDE_SKILL_DIR}/../adversarial-review/SKILL.md`), `rtfm` (`${CLAUDE_SKILL_DIR}/../rtfm/SKILL.md`), `no-hidden-config` (`${CLAUDE_SKILL_DIR}/../no-hidden-config/SKILL.md`), `no-bolt-ons` (`${CLAUDE_SKILL_DIR}/../no-bolt-ons/SKILL.md`), `yagni` (`${CLAUDE_SKILL_DIR}/../yagni/SKILL.md`), `delight-users` (`${CLAUDE_SKILL_DIR}/../delight-users/SKILL.md`), `safe-to-deploy` (`${CLAUDE_SKILL_DIR}/../safe-to-deploy/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `stepped-complexity` (`${CLAUDE_SKILL_DIR}/../stepped-complexity/SKILL.md`), `adversarial-review` (`${CLAUDE_SKILL_DIR}/../adversarial-review/SKILL.md`), `rtfm` (`${CLAUDE_SKILL_DIR}/../rtfm/SKILL.md`), `vorpal` (`${CLAUDE_SKILL_DIR}/../vorpal/SKILL.md`), `no-hidden-config` (`${CLAUDE_SKILL_DIR}/../no-hidden-config/SKILL.md`), `no-bolt-ons` (`${CLAUDE_SKILL_DIR}/../no-bolt-ons/SKILL.md`), `yagni` (`${CLAUDE_SKILL_DIR}/../yagni/SKILL.md`), `delight-users` (`${CLAUDE_SKILL_DIR}/../delight-users/SKILL.md`), `safe-to-deploy` (`${CLAUDE_SKILL_DIR}/../safe-to-deploy/SKILL.md`). Read any cited skill file before acting when its trigger applies.

@@ -28,6 +28,7 @@ Read `~/.config/astack/settings.json` before starting. If missing, use defaults 
 ## Workspaces & role split
 
 - **Isolated workspaces:** give each worker an isolated **slates** volume (preferred when available) or a git worktree (`git worktree add <program>/<worker> -b <prefix>/<lane>`). Give each reviewer an isolated **slates** volume or read-only review worktree. For a successor, remove the old volume or worktree first so parallel runs never collide.
+- **Code-graph index** (**vorpal**, optional): refresh via `astack-tools vorpal index`. Add `--external` for read-only clones. Fall back to `rg` and `git` when absent.
 - **Strict role split:** workers implement all changes; reviewers stay strictly read-only. Reviewers never write or apply fixes themselves, because an author checks what it meant to build. Route reviewer findings to workers to implement and resubmit.
 - **No nested spawning:** keep one worker per task. Workers, reviewers, and researchers never spawn subagents, because nested spawning breaks clock and scope control.
 
@@ -50,6 +51,7 @@ Never message agents just to ask how it's going; check their branch, artifacts, 
 Treat external-harness CLIs (`codex`, `claude`, `agy`, `cursor`, `devin`, `pi`, `gemini`, custom CLI) as delegated tools ("agents as tools").
 
 - Launch external agents via `astack-dispatch spawn` (tracked `run_id`, PID, timeout, receipt) or `astack-dispatch batch` (parallel wave barrier). See `astack-dispatch --help`.
+- Pass `--vorpal-index` and `--vorpal-scope-policy` on `astack-dispatch` when using **vorpal**. Policy ceilings and `outsideScopeByDir` apply via MCP (`vorpal mcp`). CLI `vorpal graph` emits `outsideScope` count only, and CLI `impact` emits neither.
 - Never use raw shell `&` or `nohup`, because untracked background shells let your harness halt mid-wave.
 - Monitor live runs with `astack-dispatch status` and `astack-status`. Stop overdue or abandoned runs with `astack-dispatch kill --run-id <id>` or `astack-dispatch kill --all`.
 - Always join live external runs with `astack-dispatch wait --all --json` (pass `--run-id` or `--session` when sharing a repo, and a bounded `--timeout`) before advancing phases or ending your turn; by default `wait` and `status` scope to the current session or repository. Completing native agents never finishes a mixed-harness wave.

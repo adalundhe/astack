@@ -30,7 +30,7 @@ Collect the report and all linked issues, PRs, docs, logs, traces, metrics, or s
   - history, config, and environment bisection;
   - runtime profiling, tracing, and telemetry.
 
-Instruct every investigator to follow **find-it** in order: replicate from real data, **shrink the repro first**, then prove the root cause. Give each investigator a project repro folder (`astack-tools repros path`) and review bundle (`astack-tools reviews path`) for standalone repros and runtime artifacts. Require minimal fix proposals with `blast-radius`.
+Instruct every investigator to follow **find-it** in order: replicate from real data, **shrink the repro first**, then prove the root cause. Give each investigator a project repro folder (`astack-tools repros path`) and review bundle (`astack-tools reviews path`) for standalone repros and runtime artifacts. Require minimal fix proposals with `blast-radius`. When **vorpal** is installed, pass `ASTACK_VORPAL_INDEX` via `--vorpal-index`. Investigators use `text_search` (enclosing symbol or single-`symbol` span), `reachable`, `data_flow`, and `observed` traces. Check graph verb/MCP relation `similar` (or edge `similar_to` in `reachable --relations similar_to` / `query`) for duplicate bug sites. Fall back to `rg` and `git` when absent.
 
 ## 3. Converge via peer **challenge** (when multiple vectors ran)
 
@@ -62,4 +62,4 @@ Dispatch `astack-worker` in an isolated workspace with the converged root cause,
 - shrunk repro and runnable before/after **prove-it** proof;
 - remaining bug risk, options if unresolved, and structural guard added.
 
-Referenced skills: `redteam` (`../redteam/SKILL.md`), `review` (`../astack-review/SKILL.md`), `lead` (`../astack-lead/SKILL.md`), `slates` (`../slates/SKILL.md`), `find-it` (`../find-it/SKILL.md`), `challenge` (`../challenge/SKILL.md`), `fix-it` (`../fix-it/SKILL.md`), `prove-it` (`../prove-it/SKILL.md`), `lookback` (`../lookback/SKILL.md`), `make-it-stick` (`../make-it-stick/SKILL.md`), `cleanup` (`../cleanup/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `redteam` (`../redteam/SKILL.md`), `review` (`../astack-review/SKILL.md`), `lead` (`../astack-lead/SKILL.md`), `slates` (`../slates/SKILL.md`), `find-it` (`../find-it/SKILL.md`), `vorpal` (`../vorpal/SKILL.md`), `challenge` (`../challenge/SKILL.md`), `fix-it` (`../fix-it/SKILL.md`), `prove-it` (`../prove-it/SKILL.md`), `lookback` (`../lookback/SKILL.md`), `make-it-stick` (`../make-it-stick/SKILL.md`), `cleanup` (`../cleanup/SKILL.md`). Read any cited skill file before acting when its trigger applies.

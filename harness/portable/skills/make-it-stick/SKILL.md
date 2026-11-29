@@ -28,7 +28,7 @@ In Lead mode, dispatch rungs 1–4 via worker + review rather than editing code 
 
 1. **Architecture:** remove the footgun structurally (isolated state, single entry, idempotency, `automate-this`), because impossible mistakes cannot recur.
 2. **Types:** make invalid states or bad calls unrepresentable (`no-implicit-states`, `check-your-boundaries`, `data-structures-first`), because types check every build.
-3. **Lint / static check / hook:** reject the pattern before commit or merge, because automation catches slips under pressure.
+3. **Lint / static check / hook:** reject the pattern before commit or merge, because automation catches slips under pressure. When **vorpal** is available, prefer `vorpal scan --index` YAML rules. Use `graph:` predicates (`resolvesTo`, `calls`, `imports`, `implements`, `minimumGrade`) when needed. Fall back to repo linters or `rg` hooks when absent.
 4. **Automated test:** add a focused behavioral test (`tests-assert-behaviour`), because a failing test blocks regression.
 5. **Docs, rule, or skill edit (last resort):** use only for judgment calls rungs 1–4 miss, because nothing fails when an agent skips them. Include explicit conditions and an example, and show rule edits to the person first. Always edit a plugin's source repo, never its installed copy.
 
@@ -40,6 +40,6 @@ Track where each lesson helped, missed, or hurt. Narrow overly broad lessons. De
 
 **Done when:** scoped lessons are saved via **lookback**, recurring failures have structural guards, and disproved lessons are pruned.
 
-Referenced skills: `lookback` (`../lookback/SKILL.md`), `lookup` (`../lookup/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `lookback` (`../lookback/SKILL.md`), `lookup` (`../lookup/SKILL.md`), `vorpal` (`../vorpal/SKILL.md`). Read any cited skill file before acting when its trigger applies.
 
 <!-- Adapts pstack's reflect skill, correct skill, and encode-lessons-in-structure principle (MIT, Copyright (c) 2026 Lauren Tan). See NOTICE.md. -->

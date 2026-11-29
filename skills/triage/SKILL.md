@@ -23,6 +23,7 @@ Inspect recent changes near onset with safe read-only probes:
 - app, container, serverless, or edge deploys, GitOps syncs, and feature-flag flips;
 - IaC applies, IAM/security merges, DNS/CDN/WAF/routing edits, and secret or TLS rotations;
 - platform audit logs, autoscaling events, and upstream provider status or quota changes.
+- **Code-graph correlation** (**vorpal**, optional): map failing endpoints and symbols with `requests`/`notifies` and `reachable`. Check `impact --since` and `observed` traces, or fall back to `rg` and `git`.
 
 ## 3. Isolate systematically across layers (read-only probes)
 

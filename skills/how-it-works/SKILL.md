@@ -12,6 +12,7 @@ If the question is ambiguous, state which interpretation you're answering and pr
 
 1. **Check existing docs first** (**rtfm**): read READMEs, docs, and architecture decisions.
 2. **Explore read-only.** Lead only: delegate large areas to `astack:researcher`—subagents never spawn subagents.
+   - When **vorpal** is available, trace execution with `graph` (`callers`/`callees`/`implementors`/`requests`/`notifies`). Use `data_flow`, `reachable`, and digest-verified `snippet` for fresh `file:line` citations. Fall back to `rg` and `git` when absent.
 3. **Verify critical claims by running code:** run a test, trace, log, or scratch command (**prove-it**). Label each claim as **ran** or **read**.
 4. **Write for a new engineer:** cover user-visible purpose, main components, end-to-end flow, state, and gotchas. Cite `file:line`, define unfamiliar terms inline, add a diagram (**show-the-states**), and walk one concrete example.
 5. **For "where should this live":** show analogous code and dependency direction, then give one clear recommendation.

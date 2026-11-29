@@ -1,6 +1,6 @@
 # astack
 
-`astack` is an opinionated toolkit for Claude Code, Codex, Cursor, Antigravity (agy), Pi, Devin, and other Agent Skills hosts. It pairs 98 on-demand skills (only one, go, sits in your context window until needed) with deterministic CLI tools for the parts you shouldn't leave to LLM vibes: merge verification, test-gate tripwires, normalized review risk and capture-recapture ledgers, rate-limit-aware PR and ticket watchers, pinned multi-repo release trains, checked TLC statecharts with view modules, and durable local evidence and lessons. It's my personal toolkit for making sense of and executing on hard problems at scale, whether infrastructural, testing, or product.
+`astack` is an opinionated toolkit for Claude Code, Codex, Cursor, Antigravity (agy), Pi, Devin, and other Agent Skills hosts. It pairs 99 on-demand skills (only one, go, sits in your context window until needed) with deterministic CLI tools for the parts you shouldn't leave to LLM vibes: merge verification, test-gate tripwires, normalized review risk and capture-recapture ledgers, rate-limit-aware PR and ticket watchers, pinned multi-repo release trains, checked TLC statecharts with view modules, and durable local evidence and lessons. It's my personal toolkit for making sense of and executing on hard problems at scale, whether infrastructural, testing, or product.
 
 I based much of astack off of [pstack](https://github.com/cursor/plugins/tree/main/pstack) and [mattpocock/skills](https://github.com/mattpocock/skills), credit where due and thank you.
 
@@ -52,6 +52,7 @@ To get started, run `/astack:setup` (`$astack-go setup` in Codex, `/astack-setup
 - **Role timers:** time limits for workers, reviewers, researchers, wind-down, and check-ins (defaults `60 / 30 / 30 / 5 / 5` min).
 - **CLI `PATH` links & `~/.astack`:** link `bin/astack-*` into `~/.local/bin` and initialize your local `~/.astack` store.
 - **Optional Python automation stack:** stay pure-agentic (`agentic-only`, default) or provision an isolated `uv` venv for `taskex`, `orchestral`, and `werkflow`.
+- **Optional Vorpal code graph:** install [Vorpal](https://github.com/hyper-light/vorpal) (`v0.11.0+`) via `astack-tools install-vorpal`, default `learned` embeddings (optional `semantic-f16`/`semantic-f32`), and multi-harness MCP wiring (`astack-tools vorpal configure-mcp`), or skip for instant `rg`/`git` fallback.
 
 Settings live in `~/.config/astack/settings.json`. If you skip setup, `astack` runs out of the box in `supervised` mode using your current session's model.
 
@@ -118,11 +119,11 @@ Every bundled tool is stdlib-only Python and runs on macOS, Linux, and Windows.
 
 | Tool | What it does |
 |---|---|
-| `astack-tools` | Manages `~/.astack` (`home`, `init-home`, `lessons`, `arch`, `research`, `docs`, `reviews`, `repros`, `automations`, `logging` `path\|list`), installs native agents, links `bin/` onto `PATH`, and manages the optional `uv` venv. |
-| `astack-dispatch` | Dispatches and supervises cross-harness agents (`claude`, `codex`, `agy`, `cursor`, `devin`, `pi`, `gemini`, custom CLI), enforces `reviewer_pool`, and writes JSON receipts. |
+| `astack-tools` | Manages `~/.astack` (`home`, `init-home`, `lessons`, `arch`, `research`, `docs`, `reviews`, `repros`, `automations`, `logging` `path\|list`), installs native agents, links `bin/` onto `PATH`, installs/indexes/wires optional [Vorpal](https://github.com/hyper-light/vorpal) (`install-vorpal`, `vorpal index`, `vorpal configure-mcp`), and manages the optional `uv` venv. |
+| `astack-dispatch` | Dispatches and supervises cross-harness agents (`claude`, `codex`, `agy`, `cursor`, `devin`, `pi`, `gemini`, custom CLI), enforces `reviewer_pool`, propagates optional `--vorpal-index` / `--vorpal-scope-policy` scope ceilings, and writes JSON receipts. |
 | `astack-verify-merge` | Verifies claimed commits are actually on the target branch and audits merge ranges without trusting worker summaries. |
 | `astack-check-gates` | Scans git ranges for deleted/renamed tests, skips, lint/typecheck mutes, weakened assertions, loosened tolerances, and CI config edits. |
-| `astack-review-ledger` | Thin CLI over lean `lib/astack_ledger/` (`risk`, `capture`, `engine`, `format`) evaluating structural review gates, capture-recapture saturation (`D > 0`) with parallel secondary expansion, additive Bayesian `[0, 1)` vector risk & epistemic `gap_mass` scoring (`score`), greedy risk-scaled Wave 1, evidence-driven post-wave recharge & returned capacity, detection-debiased dynamic gap allocation (`--outcomes`), sharp exchangeable residual brackets, and contrastive `gap_brief` routing (see [docs/review-approach.md](./docs/review-approach.md)). |
+| `astack-review-ledger` | Thin CLI over lean `lib/astack_ledger/` (`risk`, `capture`, `engine`, `format`) evaluating structural review gates, capture-recapture saturation (`D > 0`) with parallel secondary expansion, additive Bayesian `[0, 1)` vector risk & epistemic `gap_mass` scoring (`score`, including optional Vorpal code-graph blast-radius signals), greedy risk-scaled Wave 1, evidence-driven post-wave recharge & returned capacity, detection-debiased dynamic gap allocation (`--outcomes`), sharp exchangeable residual brackets, and contrastive `gap_brief` routing (see [docs/review-approach.md](./docs/review-approach.md)). |
 | `astack-watch-pr` | Good-citizen PR/MR watcher for GitHub, GitLab, and Bitbucket (`ETag`/304, GraphQL-to-REST fallback, rate-limit pacing, stacked PRs, holds, `patch-id-check`, `diff-guard`, `authorship-check`, and evidence-checked `reply`). |
 | `astack-watch-tickets` | Rate-limit-safe ticket watcher and security-fenced ingester for GitHub Issues, Jira, and Linear (backed by `lib/astack_tickets/`). |
 | `astack-release` | Multi-repo PR merge and deploy train manager with DAG checks, pinned immutable outputs, floating-ref rejection, `autonomy` gates, rollback plans, and Mermaid runbooks. |
@@ -134,10 +135,10 @@ Every bundled tool is stdlib-only Python and runs on macOS, Linux, and Windows.
 
 ## Skills
 
-98 skills total (`go` + 97 hidden). Only `go` sits in your model catalog; every other skill is loaded on demand by path. Direct invocation uses `/astack:<name>` in Claude Code, `/<name>` in Cursor, and `$<name>` in Codex (`go`, `lead`, `setup`, `status`, and `review` take an `astack-` prefix in Cursor and Codex).
+99 skills total (`go` + 98 hidden). Only `go` sits in your model catalog; every other skill is loaded on demand by path. Direct invocation uses `/astack:<name>` in Claude Code, `/<name>` in Cursor, and `$<name>` in Codex (`go`, `lead`, `setup`, `status`, and `review` take an `astack-` prefix in Cursor and Codex).
 
 <details>
-<summary><strong>Browse all 98 skills</strong></summary>
+<summary><strong>Browse all 99 skills</strong></summary>
 
 ### Entry point, planning, and orchestration
 
@@ -151,7 +152,7 @@ Every bundled tool is stdlib-only Python and runs on macOS, Linux, and Windows.
 - `workflow-this`: turns a `dagify` graph into a resumable script or CI workflow with explicit task states.
 - `lead`: coordinates parallel time-boxed workers in isolated Slates volumes or git worktrees with verified merges and durable `LANES.md` logs.
 - `slates`: provisions, snapshots, merges, lands, and cleans up RAM-backed copy-on-write VFS workspaces with Slates.
-- `setup`: configures role models, approved `reviewer_pool`, `autonomy`, timers, `~/.astack`, `PATH` links, and optional Python tooling.
+- `setup`: configures role models, approved `reviewer_pool`, `autonomy`, timers, `~/.astack`, `PATH` links, optional Vorpal setup/indexing, and optional Python tooling.
 - `status`: shows active workers, reviewers, researchers, timers, latest commits, and waiting questions.
 - `whatsup`: post-break catch-up brief covering what landed, what broke, experiments, research, and waiting calls.
 - `track-it`: syncs DAG tasks and progress to GitHub Issues, Jira, Linear, or another tracker.
@@ -192,7 +193,7 @@ Every bundled tool is stdlib-only Python and runs on macOS, Linux, and Windows.
 - `ab-test`: benchmarks variants in isolated workspaces with alternating rounds and grafts winning ideas before deleting losers.
 - `decide-by-data`: settles design or config trade-offs with measurements instead of debate.
 - `baseline`: keeps competitor benchmarks fair (same driver, release tuning, error checks, alternating runs).
-- `clamber`: iterative optimization loop—baseline everything, change one thing at a time, commit gains, revert regressions.
+- `clamber`: bold, vectored, pooled optimization loop (`worker_pool` + `researcher_pool` + `astack-clamber-ledger`)—profile bottlenecks, allocate models by concentration, gate with Holm–Bonferroni and Amdahl checks, graft wins, and re-profile.
 - `swarm-hypothesis`: builds competing implementations in parallel isolated workspaces, benchmarks them, grafts the best parts, and keeps the winner.
 
 ### Refactoring and cleanup
@@ -233,6 +234,7 @@ Every bundled tool is stdlib-only Python and runs on macOS, Linux, and Windows.
 ### Understanding, memory, and communication
 
 - `how-it-works`: read-only codebase walkthrough with `file:line` citations, marking claims as run vs. read.
+- `vorpal`: queries, scopes, and safely rewrites code with the [Vorpal](https://github.com/hyper-light/vorpal) code knowledge graph (`v0.11.0+`), immutable scope ceilings, honesty margins, and clean `rg`/`git` fallback.
 - `show-the-states`: diagrams states, triggers, failure paths, and observed probabilities in Mermaid (backed by `astack-statechart`).
 - `run-it-back`: restates goal, scope, exclusions, and assumptions in short checkable lines before coding.
 - `play-with-me`: builds a quick throwaway mockup, script, or demo proactively so you can try an idea first.

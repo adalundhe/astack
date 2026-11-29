@@ -25,7 +25,7 @@ Evaluate the bug and any side effect along two axes:
 ## Ten rules for every fix
 
 1. **Repro and test first (`find-it`):** back every fix with a repro and failing behavior test. Extend existing tests before adding files.
-2. **Keep it minimal:** write the smallest correct fix using existing patterns, because broad edits widen blast radius and mask regressions.
+2. **Keep it minimal:** write the smallest correct fix using existing patterns, because broad edits widen blast radius and mask regressions. When **vorpal** is available, inspect callers with `--within @package`. Audit MCP `outsideScopeByDir` (CLI `vorpal graph` emits `outsideScope` count only; CLI `impact` emits neither). Run `impact` before finalizing, or fall back to `rg` and `git`.
 3. **Stay inside the fault boundary:** avoid extra state, duplicate stores, or unrelated refactors, because extra state drifts and creates new bugs.
 4. **Fix concurrency at the state level:** treat races and deadlocks as mismanaged state first, because arbitrary locks hide bugs instead of solving them.
 5. **Make implicit state machines explicit:** replace boolean-flag soup with explicit states, because flag combinations hide impossible transitions.

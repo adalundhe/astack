@@ -34,6 +34,7 @@ A Python view module maps each parsed state dict `s` into the reader's words:
 ## Authoring and reviewing state charts
 
 1. **State the context first:** name the system, the question answered, and the scope. Cite where states come from (code `file:line`, model + view module, logs, or design).
+   - When **vorpal** is available, enumerate state enums, transitions, and callers first. Use `code_search`, `graph refs`, and `reachable` before drawing Mermaid diagrams. Fall back to `rg` and `git` when absent.
 2. **Use domain words, not variable names:** name states after outcomes (`"Paying"`, `"Lease held"`) and label edges with event plus bracketed guard (`"click play [loading]"`).
 3. **Include structure:** show start/end states, nested substates for phases, and parallel regions for independent components.
 4. **Add probabilities only from data:** cite source, window, and count. Without data, run a seeded simulation or use **research-this** for published rates—never guess (`no-picked-constants`).

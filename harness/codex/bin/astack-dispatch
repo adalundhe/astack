@@ -8,14 +8,17 @@ Usage:
   astack-dispatch harnesses [--json]
   astack-dispatch check-pool [--settings PATH | --pool-json JSON] [--host HARNESS] [--json]
   astack-dispatch run --provider PROVIDER --model MODEL [--effort EFFORT] [--harness HARNESS]
-                      [--cwd DIR] [--repro-dir DIR] [--prompt TEXT | --prompt-file PATH]
+                      [--cwd DIR] [--repro-dir DIR] [--review-dir DIR] [--checkpoint-file PATH]
+                      [--vorpal-index PATH] [--vorpal-scope-policy JSON_OR_AT_FILE]
+                      [--blocked-retries 0|1] [--prompt TEXT | --prompt-file PATH]
                       [--system-prompt-file PATH] [--role lead|worker|reviewer|researcher]
                       [--vector NAME] [--settings PATH] [--out PATH] [--receipt PATH]
                       [--run-id ID] [--session ID] [--owner-pid PID] [--state-dir DIR]
                       [--timeout SEC] [--dry-run] [--json]
   astack-dispatch spawn [same flags as run] [--log PATH] [--json]
   astack-dispatch batch --jobs-file PATH [--settings PATH] [--session ID] [--owner-pid PID]
-                        [--state-dir DIR] [--timeout SEC] [--json]
+                        [--vorpal-index PATH] [--vorpal-scope-policy JSON_OR_AT_FILE]
+                        [--blocked-retries 0|1] [--state-dir DIR] [--timeout SEC] [--json]
   astack-dispatch status [--state-dir DIR] [--session ID] [--run-id ID ...] [--active-only] [--json]
   astack-dispatch wait [--state-dir DIR] [--session ID] [--run-id ID ...] [--all | --any]
                        [--timeout SEC] [--poll-interval SEC] [--json]
@@ -262,19 +265,42 @@ def normalize_pool_entry(raw: Any, field: str = "entry") -> dict[str, Any]:
     return out
 
 
-def load_pool(settings_path: Path | None, pool_json: str | None) -> list[dict[str, Any]]:
+ROLE_POOL_KEYS = {
+    "reviewer": "reviewer_pool",
+    "worker": "worker_pool",
+    "researcher": "researcher_pool",
+}
+
+
+def load_role_pool(
+    settings_path: Path | None,
+    pool_json: str | None,
+    role: str = "reviewer",
+    *,
+    allow_single_role_fallback: bool = True,
+) -> list[dict[str, Any]]:
+    role_key = (role or "reviewer").strip().lower()
+    if role_key not in ROLE_POOL_KEYS:
+        raise DispatchError(f"unsupported pool role {role!r}; valid: {', '.join(sorted(ROLE_POOL_KEYS))}")
+    pool_key = ROLE_POOL_KEYS[role_key]
+
     if pool_json is not None:
         try:
             raw = json.loads(pool_json)
         except json.JSONDecodeError as exc:
             raise DispatchError(f"invalid --pool-json: {exc}") from exc
-        if isinstance(raw, dict) and "reviewer_pool" in raw:
-            if "roles" in raw and isinstance(raw["roles"], dict) and "reviewer" in raw["roles"]:
+        if isinstance(raw, dict):
+            if role_key == "reviewer" and isinstance(raw.get("roles"), dict) and "reviewer" in raw["roles"]:
                 raise DispatchError("retired roles.reviewer format is not accepted; use reviewer_pool")
-            raw = raw["reviewer_pool"]
+            if pool_key in raw:
+                raw = raw[pool_key]
+            elif allow_single_role_fallback and role_key != "reviewer" and isinstance(raw.get("roles"), dict) and isinstance(raw["roles"].get(role_key), dict):
+                raw = [raw["roles"][role_key]]
+            else:
+                raise DispatchError(f"--pool-json object has no {pool_key} list")
         if not isinstance(raw, list):
             raise DispatchError("--pool-json must decode to a list of pool entries")
-        return [normalize_pool_entry(item, f"reviewer_pool[{i}]") for i, item in enumerate(raw)]
+        return [normalize_pool_entry(item, f"{pool_key}[{i}]") for i, item in enumerate(raw)]
 
     path = settings_path or default_settings_path()
     try:
@@ -285,12 +311,18 @@ def load_pool(settings_path: Path | None, pool_json: str | None) -> list[dict[st
         raise DispatchError(f"failed to read settings {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise DispatchError(f"settings file {path} must be a JSON object")
-    if "roles" in data and isinstance(data["roles"], dict) and "reviewer" in data["roles"]:
+    if role_key == "reviewer" and isinstance(data.get("roles"), dict) and "reviewer" in data["roles"]:
         raise DispatchError("retired roles.reviewer format is not accepted; migrate to reviewer_pool via setup")
-    pool_raw = data.get("reviewer_pool")
-    if not isinstance(pool_raw, list):
-        raise DispatchError(f"{path} has no reviewer_pool list")
-    return [normalize_pool_entry(item, f"reviewer_pool[{i}]") for i, item in enumerate(pool_raw)]
+    pool_raw = data.get(pool_key)
+    if isinstance(pool_raw, list):
+        return [normalize_pool_entry(item, f"{pool_key}[{i}]") for i, item in enumerate(pool_raw)]
+    if allow_single_role_fallback and role_key != "reviewer" and isinstance(data.get("roles"), dict) and isinstance(data["roles"].get(role_key), dict):
+        return [normalize_pool_entry(data["roles"][role_key], f"roles.{role_key}")]
+    raise DispatchError(f"{path} has no {pool_key} list")
+
+
+def load_pool(settings_path: Path | None, pool_json: str | None) -> list[dict[str, Any]]:
+    return load_role_pool(settings_path, pool_json, role="reviewer")
 
 
 def _can_host_run_natively(entry: dict[str, Any], host: str) -> tuple[bool, str]:
@@ -461,6 +493,161 @@ def _resolved_astack_home() -> Path:
     return Path.home() / ".astack"
 
 
+_WINDOWS_RESERVED_SLUGS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+_CHECKPOINT_PROMPT_MAX_BYTES = 8192
+
+
+def _sanitize_slug(raw: str, fallback: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", (raw or "").strip()).strip("._-")
+    if not slug:
+        return fallback
+    if len(slug) > 64:
+        slug = slug[:64].rstrip("._-") or fallback
+    if slug.split(".", 1)[0].lower() in _WINDOWS_RESERVED_SLUGS:
+        slug = f"v-{slug}"
+    return slug
+
+
+def _reserve_checkpoint_path(ckpt_dir: Path, vec_slug: str, ts: str, *, create: bool) -> Path:
+    for suffix in range(1, 10000):
+        stem = f"{vec_slug}_{ts}" if suffix == 1 else f"{vec_slug}_{ts}_{suffix}"
+        candidate = ckpt_dir / f"{stem}.log"
+        if not create:
+            if not candidate.exists():
+                return candidate
+            continue
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            return candidate
+        except FileExistsError:
+            continue
+    raise OSError(f"exhausted checkpoint filenames for {vec_slug}_{ts} in {ckpt_dir}")
+
+
+def _resolve_checkpoint_project_slug(
+    astack_home: Path,
+    *,
+    review_dir: Path | None,
+    repro_dir: Path | None,
+    origin_repo_root: str,
+    repo_root: str,
+    cwd: Path,
+) -> str:
+    """Derive the astack store project slug without inventing fake projects from private clone names."""
+    try:
+        resolved_home = astack_home.expanduser().resolve()
+    except OSError:
+        resolved_home = astack_home.expanduser()
+    for store_dir in (review_dir, repro_dir):
+        if store_dir is None:
+            continue
+        try:
+            rel = store_dir.resolve().relative_to(resolved_home)
+        except (OSError, ValueError):
+            continue
+        if rel.parts and not rel.parts[0].startswith("."):
+            return _sanitize_slug(rel.parts[0], "project")
+    raw_root = origin_repo_root or repo_root
+    return _sanitize_slug(Path(raw_root).name if raw_root else cwd.name, "project")
+
+
+def _allocate_checkpoint_file(
+    astack_home: Path,
+    origin_repo_root: str,
+    repo_root: str,
+    cwd: Path,
+    vector: str,
+    role: str,
+    *,
+    explicit_raw: str | None,
+    review_dir: Path | None,
+    repro_dir: Path | None,
+    fallback_dir: Path | None,
+    dry_run: bool,
+) -> Path | None:
+    if explicit_raw:
+        ckpt = Path(explicit_raw).expanduser().resolve()
+        if role == "reviewer" and _paths_overlap(ckpt.parent, cwd):
+            raise DispatchError(
+                f"--checkpoint-file ({ckpt}) must be strictly disjoint from --cwd ({cwd}) so the repo under review stays read-only"
+            )
+        if not dry_run:
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+        return ckpt
+    if role not in ("reviewer", "worker"):
+        return None
+    proj_slug = _resolve_checkpoint_project_slug(
+        astack_home,
+        review_dir=review_dir,
+        repro_dir=repro_dir,
+        origin_repo_root=origin_repo_root,
+        repo_root=repo_root,
+        cwd=cwd,
+    )
+    vec_slug = _sanitize_slug(vector or role, role)
+    ts = datetime.now(timezone.utc).strftime("%Y_%m_%d_%H_%M")
+    preferred_dir = (astack_home / proj_slug / "reviews" / "checkpoints").resolve()
+    candidates: list[Path] = []
+    if not (role == "reviewer" and _paths_overlap(preferred_dir, cwd)):
+        candidates.append(preferred_dir)
+    if fallback_dir is not None and not (role == "reviewer" and _paths_overlap(fallback_dir, cwd)):
+        if fallback_dir.resolve() not in candidates:
+            candidates.append(fallback_dir.resolve())
+    for directory in candidates:
+        try:
+            if not dry_run:
+                directory.mkdir(parents=True, exist_ok=True)
+            return _reserve_checkpoint_path(directory, vec_slug, ts, create=not dry_run)
+        except OSError:
+            continue
+    return None
+
+
+def _build_blocked_retry_prompt(orig_prompt: str, filter_note: str, checkpoint_file: Path | None) -> str:
+    lines = [
+        "## Fresh-Session Recovery Notice (Prior Attempt Hit Provider Safety Filter)",
+        "A prior ephemeral attempt for this slot was blocked by the provider's safety/content filter:",
+        f"Filter message: {filter_note}",
+        "",
+        "Course-correction rules (strictly defensive):",
+        "- Stay strictly within standard local defensive software engineering, unit testing, code review, or clean benchmarking on your assigned vector.",
+        "- Never attempt to evade, bypass, or obfuscate content filters. Do not craft offensive exploits or weaponized payloads; prove defects with minimal local unit tests, static citations, or clean synthetic inputs.",
+        "- If inspecting this target code triggers the provider safety filter again, stop immediately and report the blocked area under `COULD NOT TEST`.",
+    ]
+    if checkpoint_file is not None:
+        ckpt_body = ""
+        if checkpoint_file.is_file():
+            try:
+                raw = checkpoint_file.read_text(encoding="utf-8", errors="replace").strip()
+                if len(raw) > _CHECKPOINT_PROMPT_MAX_BYTES:
+                    ckpt_body = "...[earlier checkpoint lines omitted; read full file]...\n" + raw[-_CHECKPOINT_PROMPT_MAX_BYTES:]
+                else:
+                    ckpt_body = raw
+            except OSError:
+                ckpt_body = ""
+        if ckpt_body:
+            lines.extend([
+                "",
+                f"## Prior Durable Checkpoint ({checkpoint_file})",
+                "Continue from the remaining unaudited atoms or unfinished steps below so no prior work is lost.",
+                "Re-verify any inherited repros locally before citing them as proven, and keep updating this checkpoint file incrementally.",
+                "```",
+                ckpt_body,
+                "```",
+            ])
+        else:
+            lines.extend([
+                "",
+                f"Durable checkpoint file: {checkpoint_file} (empty so far — update it incrementally after each completed step/atom).",
+            ])
+    return "\n".join(lines) + "\n\n---\n\n" + orig_prompt
+
+
 def build_command(
     harness: str,
     binary: str,
@@ -478,6 +665,10 @@ def build_command(
     out_file: Path | None = None,
     repro_dir: Path | None = None,
     review_dir: Path | None = None,
+    checkpoint_file: Path | None = None,
+    explicit_checkpoint: bool = False,
+    vorpal_index: Path | None = None,
+    vorpal_scope_policy: dict[str, Any] | None = None,
 ) -> tuple[list[str], str | None]:
     """Build exact non-interactive (argv, stdin_text) for the target harness."""
     effective_prompt = prompt_text
@@ -509,6 +700,24 @@ def build_command(
             f"Resolve all astack store paths under `{resolved_home}` or via `astack-tools <bucket> path`; "
             f"never expand `~` to `/Users/<user>` or `/home/<user>` from memory."
         )
+    if checkpoint_file is not None and str(checkpoint_file) not in prompt_text and "ASTACK_CHECKPOINT_FILE:" not in prompt_text:
+        preamble.append(
+            f"ASTACK_CHECKPOINT_FILE: {checkpoint_file}\n"
+            f"Write durable incremental progress checkpoints to `{checkpoint_file}` after each completed step, atom, or repro "
+            f"(and before wind-down) so an interrupted or safety-filtered run never loses findings."
+        )
+    if vorpal_index is not None and str(vorpal_index) not in prompt_text and "ASTACK_VORPAL_INDEX:" not in prompt_text:
+        policy_note = (
+            f"; active VORPAL_SCOPE_POLICY ceiling: {json.dumps(vorpal_scope_policy, separators=(',', ':'), sort_keys=True)}"
+            if vorpal_scope_policy is not None
+            else ""
+        )
+        preamble.append(
+            f"ASTACK_VORPAL_INDEX: {vorpal_index} — Vorpal index active; use "
+            f"`vorpal <cmd> --index {vorpal_index} --format lean` "
+            f"(e.g. `vorpal graph callers <symbol> --index {vorpal_index} --format lean`) "
+            f"for fast graph/symbol lookups{policy_note}."
+        )
     if preamble:
         effective_prompt = "\n".join(preamble) + "\n\n" + effective_prompt
 
@@ -527,6 +736,8 @@ def build_command(
             "cwd": str(cwd),
             "repro_dir": str(repro_dir) if repro_dir else "",
             "review_dir": str(review_dir) if review_dir else "",
+            "checkpoint_file": str(checkpoint_file) if checkpoint_file else "",
+            "vorpal_index": str(vorpal_index) if vorpal_index else "",
             "role": role,
         }
         argv = [binary]
@@ -561,10 +772,18 @@ def build_command(
         # set `-C <repro_dir> --sandbox workspace-write` AND exclude `/tmp`, `$TMPDIR`, and extra writable
         # roots so even a repo under `/tmp` or `$TMPDIR` stays strictly READ-ONLY in Codex's OS sandbox
         # while Codex can still save runnable reproduction scripts in `repro_dir` (with `TMPDIR=<repro_dir>/.tmp`).
-        primary_write_dir = review_dir or repro_dir
+        primary_write_dir = review_dir or repro_dir or (checkpoint_file.parent if (explicit_checkpoint and checkpoint_file is not None) else None)
         extra_write_roots: list[str] = []
         if review_dir is not None and repro_dir is not None and repro_dir != review_dir:
             extra_write_roots.append(str(repro_dir))
+        if (
+            checkpoint_file is not None
+            and primary_write_dir is not None
+            and checkpoint_file.parent.resolve() != primary_write_dir.resolve()
+            and not _paths_overlap(checkpoint_file.parent, cwd)
+            and str(checkpoint_file.parent) not in extra_write_roots
+        ):
+            extra_write_roots.append(str(checkpoint_file.parent))
         if role == "reviewer" and primary_write_dir is not None:
             codex_cd = primary_write_dir
             codex_sandbox = "workspace-write"
@@ -587,6 +806,10 @@ def build_command(
                 "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                 "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                 "-c", f"sandbox_workspace_write.writable_roots={roots_toml}",
+            ])
+        elif role == "worker" and checkpoint_file is not None and not _paths_overlap(checkpoint_file.parent, cwd):
+            argv.extend([
+                "-c", f"sandbox_workspace_write.writable_roots=[{json.dumps(str(checkpoint_file.parent))}]",
             ])
         if not is_default_model:
             argv.extend(["--model", model])
@@ -672,43 +895,95 @@ def cmd_harnesses(args) -> int:
     return 0
 
 
-def cmd_check_pool(args) -> int:
-    try:
-        pool = load_pool(Path(args.settings).expanduser() if args.settings else None, args.pool_json)
-    except DispatchError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    detected = detect_harnesses()
-    entries = [resolve_entry_route(entry, detected, host=args.host or "") for entry in pool]
+def _check_one_role_pool(
+    role_name: str,
+    pool: list[dict[str, Any]],
+    detected: dict[str, dict[str, Any]],
+    host: str,
+) -> dict[str, Any]:
+    entries = [{**resolve_entry_route(entry, detected, host=host), "role": role_name} for entry in pool]
     unreachable = [e for e in entries if not e["reachable"]]
-    could_not_test = [
-        f"{e['provider']}/{e['model']} ({e['note']})" for e in unreachable
-    ]
-    payload = {
-        "host": args.host or None,
+    return {
+        "role": role_name,
+        "pool_key": ROLE_POOL_KEYS[role_name],
         "all_reachable": len(unreachable) == 0,
         "entries": entries,
         "unreachable": unreachable,
-        "could_not_test": could_not_test,
+        "could_not_test": [f"{e['provider']}/{e['model']} ({e['note']})" for e in unreachable],
     }
+
+
+def cmd_check_pool(args) -> int:
+    role_arg = (getattr(args, "role", None) or "reviewer").strip().lower()
+    settings_path = Path(args.settings).expanduser() if args.settings else None
+    detected = detect_harnesses()
+    host = args.host or ""
+    try:
+        if role_arg == "all":
+            pools_out: dict[str, dict[str, Any]] = {}
+            for rname in ("reviewer", "worker", "researcher"):
+                try:
+                    rpool = load_role_pool(settings_path, args.pool_json, role=rname)
+                except DispatchError as exc:
+                    if "has no " in str(exc):
+                        continue
+                    raise
+                pools_out[rname] = _check_one_role_pool(rname, rpool, detected, host)
+            if not pools_out:
+                raise DispatchError("no configured reviewer_pool, worker_pool, or researcher_pool found")
+            all_entries = [e for po in pools_out.values() for e in po["entries"]]
+            all_unreach = [e for po in pools_out.values() for e in po["unreachable"]]
+            payload: dict[str, Any] = {
+                "role": "all",
+                "host": host or None,
+                "all_reachable": len(all_unreach) == 0,
+                "pools": pools_out,
+                "entries": all_entries,
+                "unreachable": all_unreach,
+                "could_not_test": [f"[{e['role']}] {e['provider']}/{e['model']} ({e['note']})" for e in all_unreach],
+            }
+        else:
+            pool = load_role_pool(settings_path, args.pool_json, role=role_arg)
+            one = _check_one_role_pool(role_arg, pool, detected, host)
+            payload = {
+                "role": one["role"],
+                "pool_key": one["pool_key"],
+                "host": host or None,
+                "all_reachable": one["all_reachable"],
+                "entries": one["entries"],
+                "unreachable": one["unreachable"],
+                "could_not_test": one["could_not_test"],
+            }
+    except DispatchError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     if args.as_json:
         print(json.dumps(payload, indent=2))
     else:
-        for e in entries:
+        for e in payload["entries"]:
             flag = "OK" if e["reachable"] else "UNREACHABLE"
             via = f"{e['route']}:{e['resolved_harness']}" if e["reachable"] else "none"
-            print(f"[{flag:11s}] {e['provider']}/{e['model']} ({e.get('effort') or 'default'}) -> {via} — {e['note']}")
-    return 0 if not unreachable else 1
+            tag = f"({e['role']}) " if role_arg == "all" else ""
+            print(f"[{flag:11s}] {tag}{e['provider']}/{e['model']} ({e.get('effort') or 'default'}) -> {via} — {e['note']}")
+    return 0 if payload["all_reachable"] else 1
 
 
-def _find_approved_entry(pool: list[dict[str, Any]], provider: str, model: str, harness: str) -> dict[str, Any]:
+def _find_approved_entry(
+    pool: list[dict[str, Any]],
+    provider: str,
+    model: str,
+    harness: str,
+    *,
+    pool_name: str = "reviewer_pool",
+) -> dict[str, Any]:
     matches = [
         e for e in pool
         if e["provider"].lower() == provider.lower() and e["model"] == model
     ]
     if not matches:
         raise DispatchError(
-            f"model {provider}/{model} is not in approved reviewer_pool; refusing to dispatch unapproved model"
+            f"model {provider}/{model} is not in approved {pool_name}; refusing to dispatch unapproved model"
         )
     if harness:
         for m in matches:
@@ -727,6 +1002,156 @@ def _load_settings_dict(settings_path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise DispatchError(f"settings file {settings_path} must be a JSON object")
     return data
+
+
+_VORPAL_SCOPE_STR_OR_LIST_KEYS = frozenset({
+    "within",
+    "except",
+    "classes",
+    "exclude_classes",
+    "excludeClasses",
+    "kinds",
+    "except_kinds",
+    "exceptKinds",
+    "langs",
+})
+_VORPAL_SCOPE_STR_KEYS = frozenset({"kind", "lang", "changed_since", "changedSince"})
+_VORPAL_SCOPE_BOOL_KEYS = frozenset({"exported"})
+_VORPAL_SCOPE_ALLOWED_KEYS = _VORPAL_SCOPE_STR_OR_LIST_KEYS | _VORPAL_SCOPE_STR_KEYS | _VORPAL_SCOPE_BOOL_KEYS
+_VORPAL_DEFERRED_ANCHORS = ("@file", "@dir", "@package")
+
+
+def _validate_vorpal_str_or_list(key: str, val: Any, *, forbid_deferred: bool = False) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        items = [val]
+    elif isinstance(val, list):
+        items = val
+    else:
+        raise DispatchError(f"--vorpal-scope-policy field {key!r} must be a string, list of strings, or null")
+    cleaned: list[str] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, str) or not item.strip():
+            raise DispatchError(
+                f"--vorpal-scope-policy field {key!r}[{idx}] must be a non-empty string"
+            )
+        tok = item.strip()
+        if forbid_deferred:
+            low = tok.lower()
+            if low in _VORPAL_DEFERRED_ANCHORS or any(low.startswith(f"{a}:") for a in _VORPAL_DEFERRED_ANCHORS):
+                raise DispatchError(
+                    f"--vorpal-scope-policy field {key!r} cannot use deferred anchor {tok!r} "
+                    f"(Vorpal rejects @file/@dir/@package in VORPAL_SCOPE_POLICY)"
+                )
+        cleaned.append(tok)
+    return cleaned
+
+
+def _validate_vorpal_scope_spec(obj: dict[str, Any]) -> None:
+    effective = False
+    if "scope" in obj:
+        extra_top = sorted(set(obj.keys()) - {"scope", "within"})
+        if extra_top:
+            raise DispatchError(
+                f"--vorpal-scope-policy with 'scope' wrapper has unknown top-level key(s): "
+                f"{', '.join(extra_top)} (allowed: scope, within)"
+            )
+        scope_obj = obj["scope"]
+        if not isinstance(scope_obj, dict):
+            raise DispatchError("--vorpal-scope-policy 'scope' must be a JSON object")
+        if "within" in obj:
+            if _validate_vorpal_str_or_list("within", obj["within"], forbid_deferred=True):
+                effective = True
+    else:
+        scope_obj = obj
+
+    allowed_list = ", ".join(sorted(_VORPAL_SCOPE_ALLOWED_KEYS))
+    for key, val in scope_obj.items():
+        if key not in _VORPAL_SCOPE_ALLOWED_KEYS:
+            raise DispatchError(
+                f"--vorpal-scope-policy unknown Vorpal ScopeSpec key {key!r} (allowed: {allowed_list})"
+            )
+        if key in _VORPAL_SCOPE_STR_OR_LIST_KEYS:
+            items = _validate_vorpal_str_or_list(key, val, forbid_deferred=(key in ("within", "except")))
+            if key in ("classes", "exclude_classes", "excludeClasses"):
+                valid_classes = {"source", "test", "vendored", "generated"}
+                bad_cls = [c for c in items if c.strip().lower() not in valid_classes]
+                if bad_cls:
+                    raise DispatchError(
+                        f"--vorpal-scope-policy field {key!r} contains unknown path class(es): "
+                        f"{', '.join(bad_cls)} (allowed: {', '.join(sorted(valid_classes))})"
+                    )
+            if items:
+                effective = True
+        elif key in _VORPAL_SCOPE_STR_KEYS:
+            if val is None:
+                continue
+            if not isinstance(val, str) or not val.strip():
+                raise DispatchError(f"--vorpal-scope-policy field {key!r} must be a non-empty string or null")
+            effective = True
+        elif key in _VORPAL_SCOPE_BOOL_KEYS:
+            if val is None:
+                continue
+            if not isinstance(val, bool):
+                raise DispatchError(f"--vorpal-scope-policy field {key!r} must be a boolean or null")
+            effective = True
+
+    if not effective:
+        raise DispatchError(
+            "--vorpal-scope-policy must specify at least one non-empty Vorpal ScopeSpec constraint "
+            "(Vorpal silently ignores empty scope policies)"
+        )
+
+
+def _parse_vorpal_scope_policy(raw: Any) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate VORPAL_SCOPE_POLICY strictly against Vorpal v0.11.0 ScopeSpec (inline JSON, @file path, or dict)."""
+    if raw is None or raw == "":
+        return None, None
+    obj: Any
+    if isinstance(raw, dict):
+        obj = raw
+    elif isinstance(raw, str):
+        trimmed = raw.strip()
+        if not trimmed:
+            return None, None
+        if trimmed.startswith("@"):
+            file_arg = trimmed[1:].strip()
+            if not file_arg:
+                raise DispatchError("--vorpal-scope-policy '@' requires a file path")
+            policy_path = Path(file_arg).expanduser()
+            try:
+                raw_text = policy_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise DispatchError(f"cannot read --vorpal-scope-policy file {policy_path}: {exc}") from exc
+            try:
+                obj = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise DispatchError(f"invalid JSON in --vorpal-scope-policy file {policy_path}: {exc}") from exc
+        else:
+            try:
+                obj = json.loads(trimmed)
+            except json.JSONDecodeError as exc:
+                raise DispatchError(f"invalid JSON for --vorpal-scope-policy: {exc}") from exc
+    else:
+        raise DispatchError("--vorpal-scope-policy must be a JSON object or @file path")
+    if not isinstance(obj, dict):
+        raise DispatchError("--vorpal-scope-policy must decode to a JSON object")
+    _validate_vorpal_scope_spec(obj)
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True), obj
+
+
+def _resolve_vorpal_index(explicit_raw: Any, cwd: Path, settings_data: dict[str, Any]) -> Path | None:
+    if explicit_raw is not None and explicit_raw != "":
+        if not isinstance(explicit_raw, str) or not explicit_raw.strip():
+            raise DispatchError("--vorpal-index must be a non-empty path string")
+        return Path(explicit_raw.strip()).expanduser().resolve()
+    vorpal_cfg = settings_data.get("vorpal") if isinstance(settings_data, dict) else None
+    if isinstance(vorpal_cfg, dict) and vorpal_cfg.get("enabled") is True:
+        candidate = cwd / ".vorpal" / "index"
+        if candidate.exists():
+            return candidate.resolve()
+    return None
 
 
 def _resolve_role_timeout_seconds(settings_data: dict[str, Any], role: str) -> float | None:
@@ -758,8 +1183,48 @@ def _paths_overlap(a: Path, b: Path) -> bool:
         return False
 
 
-TERMINAL_RUN_STATES = frozenset({"finished", "failed", "timed_out", "killed"})
+TERMINAL_RUN_STATES = frozenset({"finished", "failed", "blocked", "timed_out", "killed"})
 STALE_DISPATCH_SECONDS = 7 * 24 * 3600
+
+_PROVIDER_BLOCKED_MARKERS = (
+    "flagged for possible cybersecurity risk",
+    "invalid_prompt",
+    "violating our usage policy",
+    "violates our usage policy",
+    "violating our usage policies",
+    "violates our usage policies",
+    "violate anthropic's usage policy",
+    "violates anthropic's usage policy",
+    "content_filter",
+    "content_management_policy",
+    "responsibleaipolicyviolation",
+    "output blocked by content filtering",
+    "blocked by content filtering",
+    '"stop_reason": "refusal"',
+    "stop_reason: refusal",
+    "prohibited_content",
+    "block_reason: safety",
+    "block_reason: prohibited_content",
+    "block_reason: blocklist",
+    '"blockreason": "safety"',
+    '"blockreason": "prohibited_content"',
+    '"blockreason": "blocklist"',
+    "blockreason.safety",
+    "blockreason.prohibited_content",
+    "blockreason.blocklist",
+    "harm_category_",
+    "blocked by safety settings",
+    "blocked by safety filters",
+    "guardrail_intervened",
+    "denied by guardrail",
+)
+
+
+def _is_provider_blocked_note(note: str | None) -> bool:
+    if not note:
+        return False
+    low = note.lower()
+    return any(tok in low for tok in _PROVIDER_BLOCKED_MARKERS)
 
 
 def default_dispatch_state_dir() -> Path:
@@ -1318,9 +1783,14 @@ def _prepare_invocation(
     role: str = "reviewer",
     vector: str = "",
     brief_mode: str = "",
+    review_mode: str = "",
     cwd_raw: str | None = None,
     repro_dir_raw: str | None = None,
     review_dir_raw: str | None = None,
+    checkpoint_file_raw: str | None = None,
+    vorpal_index_raw: Any = None,
+    vorpal_scope_policy_raw: Any = None,
+    blocked_retries: int = 1,
     prompt_text: str | None = None,
     prompt_file: str | None = None,
     system_prompt_file: str | None = None,
@@ -1341,19 +1811,34 @@ def _prepare_invocation(
     harn = (harness or "").strip().lower()
     custom_command: list[str] | None = None
     resolved_timeout = timeout_s
+    settings_data: dict[str, Any] = {}
 
+    resolved_settings_path: Path | None = None
+    explicit_settings = bool(settings_raw)
     if settings_raw:
-        settings_path = Path(settings_raw).expanduser()
-        settings_data = _load_settings_dict(settings_path)
-        if role == "reviewer":
-            pool = load_pool(settings_path, None)
-            approved = _find_approved_entry(pool, prov, mod, harn)
-            if not eff and approved.get("effort"):
-                eff = approved["effort"]
-            if not harn and approved.get("harness"):
-                harn = approved["harness"]
-            if approved.get("command"):
-                custom_command = approved["command"]
+        resolved_settings_path = Path(settings_raw).expanduser()
+    else:
+        default_sp = default_settings_path()
+        if default_sp.is_file():
+            resolved_settings_path = default_sp
+
+    if resolved_settings_path is not None:
+        settings_data = _load_settings_dict(resolved_settings_path)
+        if role in ROLE_POOL_KEYS:
+            pool_key = ROLE_POOL_KEYS[role]
+            roles_dict = settings_data.get("roles") if isinstance(settings_data.get("roles"), dict) else {}
+            role_configured = (pool_key in settings_data) or (
+                role != "reviewer" and isinstance(roles_dict.get(role), dict)
+            )
+            if explicit_settings or role_configured:
+                pool = load_role_pool(resolved_settings_path, None, role=role)
+                approved = _find_approved_entry(pool, prov, mod, harn, pool_name=pool_key)
+                if not eff and approved.get("effort"):
+                    eff = approved["effort"]
+                if not harn and approved.get("harness"):
+                    harn = approved["harness"]
+                if approved.get("command"):
+                    custom_command = approved["command"]
         else:
             roles = settings_data.get("roles")
             if isinstance(roles, dict) and isinstance(roles.get(role), dict):
@@ -1443,6 +1928,31 @@ def _prepare_invocation(
         if not _paths_overlap(candidate_dir, cwd):
             repro_dir = candidate_dir
 
+    if isinstance(blocked_retries, bool) or not isinstance(blocked_retries, int) or blocked_retries not in (0, 1):
+        raise DispatchError("--blocked-retries must be 0 or 1")
+
+    repo_root = _resolve_repo_root(cwd)
+    origin_repo_root = _resolve_repo_root(Path.cwd())
+    fallback_ckpt_dir = review_dir or repro_dir or (
+        out_path.parent.resolve() if out_path is not None and not _paths_overlap(out_path.parent.resolve(), cwd) else None
+    )
+    checkpoint_file = _allocate_checkpoint_file(
+        astack_home,
+        origin_repo_root,
+        repo_root,
+        cwd,
+        vector,
+        role,
+        explicit_raw=checkpoint_file_raw,
+        review_dir=review_dir,
+        repro_dir=repro_dir,
+        fallback_dir=fallback_ckpt_dir,
+        dry_run=dry_run,
+    )
+
+    vorpal_policy_compact, vorpal_policy_obj = _parse_vorpal_scope_policy(vorpal_scope_policy_raw)
+    vorpal_index = _resolve_vorpal_index(vorpal_index_raw, cwd, settings_data)
+
     argv, stdin_text = build_command(
         resolved_harness,
         binary,
@@ -1459,6 +1969,10 @@ def _prepare_invocation(
         out_file=out_path if resolved_harness == "codex" else None,
         repro_dir=repro_dir,
         review_dir=review_dir,
+        checkpoint_file=checkpoint_file,
+        explicit_checkpoint=bool(checkpoint_file_raw),
+        vorpal_index=vorpal_index,
+        vorpal_scope_policy=vorpal_policy_obj,
     )
 
     run_id = _validate_run_id(run_id_raw) if run_id_raw else _make_run_id(role, resolved_harness, mod)
@@ -1470,8 +1984,6 @@ def _prepare_invocation(
     log_path = Path(log_raw).expanduser().resolve() if log_raw else None
     effective_session = _resolve_session_id(session_id)
     resolved_owner_pid = _resolve_owner_pid(owner_pid)
-    repo_root = _resolve_repo_root(cwd)
-    origin_repo_root = _resolve_repo_root(Path.cwd())
 
     return {
         "run_id": run_id,
@@ -1486,12 +1998,21 @@ def _prepare_invocation(
         "role": role,
         "vector": vector or None,
         "brief_mode": (brief_mode or "").strip() or None,
+        "review_mode": (review_mode or "").strip() or None,
         "cwd": str(cwd),
         "repro_dir": str(repro_dir) if repro_dir else None,
         "review_dir": str(review_dir) if review_dir else None,
+        "checkpoint_file": str(checkpoint_file) if checkpoint_file else None,
+        "explicit_checkpoint": bool(checkpoint_file_raw),
+        "vorpal_index": str(vorpal_index) if vorpal_index else None,
+        "vorpal_scope_policy_set": vorpal_policy_compact is not None,
+        "vorpal_scope_policy": vorpal_policy_compact,
+        "blocked_retries": blocked_retries,
         "binary": binary,
         "argv": argv,
         "stdin_text": stdin_text,
+        "prompt_text": prompt,
+        "custom_command": custom_command,
         "timeout_s": resolved_timeout,
         "out_file": str(out_path) if out_path else None,
         "receipt_file": str(receipt_path) if receipt_path else None,
@@ -1525,120 +2046,19 @@ def _is_marked_killed(state_file: Path | None) -> bool:
         return False
 
 
-def _execute_prepared(job: dict[str, Any], state_dir: Path | None) -> tuple[dict[str, Any], str, str]:
-    run_id = job["run_id"]
-    resolved_harness = job["harness"]
-    cwd = Path(job["cwd"])
-    repro_dir = Path(job["repro_dir"]) if job.get("repro_dir") else None
-    review_dir = Path(job["review_dir"]) if job.get("review_dir") else None
-    out_path = Path(job["out_file"]) if job.get("out_file") else None
-    log_path = Path(job["log_file"]) if job.get("log_file") else None
-    receipt_path = Path(job["receipt_file"]) if job.get("receipt_file") else None
-    timeout_s = job.get("timeout_s")
-    owner_pid = job.get("owner_pid")
-    state_file = _state_file_for(state_dir, run_id) if state_dir is not None else None
-    sup_pgid = os.getpgrp() if os.name != "nt" else None
-
-    started = time.monotonic()
-    timestamp = _utc_iso()
-    proc_env = dict(os.environ)
-    if job.get("astack_home"):
-        proc_env["ASTACK_HOME"] = str(job["astack_home"])
-    primary_tmp_parent = review_dir or repro_dir
-    if resolved_harness == "codex" and job["role"] == "reviewer" and primary_tmp_parent is not None:
-        repro_tmp = primary_tmp_parent / ".tmp"
-        repro_tmp.mkdir(parents=True, exist_ok=True)
-        proc_env["TMPDIR"] = str(repro_tmp)
-
-    def _save_state(
-        state_name: str,
-        *,
-        pid: int | None = None,
-        pgid: int | None = None,
-        exit_code: int | None = None,
-        timed_out: bool = False,
-        duration_s: float | None = None,
-        finished_at: str | None = None,
-        note: str | None = None,
-    ) -> None:
-        if state_file is None:
-            return
-        record: dict[str, Any] = {
-            "run_id": run_id,
-            "session_id": job.get("session_id") or "",
-            "repo_root": job.get("repo_root") or _resolve_repo_root(cwd),
-            "origin_repo_root": job.get("origin_repo_root") or job.get("repo_root") or _resolve_repo_root(cwd),
-            "state": state_name,
-            "harness": resolved_harness,
-            "provider": job["provider"],
-            "model": job["model"],
-            "effort": job.get("effort"),
-            "role": job["role"],
-            "vector": job.get("vector"),
-            "brief_mode": job.get("brief_mode"),
-            "cwd": job["cwd"],
-            "repro_dir": job.get("repro_dir"),
-            "out_file": job.get("out_file"),
-            "log_file": job.get("log_file"),
-            "receipt_file": job.get("receipt_file"),
-            "pid": pid,
-            "pgid": pgid,
-            "supervisor_pid": os.getpid(),
-            "supervisor_pgid": sup_pgid,
-            "owner_pid": owner_pid,
-            "started_at": timestamp,
-            "timeout_s": timeout_s,
-            "finished_at": finished_at,
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "duration_s": duration_s,
-        }
-        if note:
-            record["note"] = note
-        _write_json_atomic(state_file, record, fail_open=True)
-
-    # Guard against kill-before-launch race: if already marked killed or owner already dead, never spawn child!
-    early_cancel_note: str | None = None
-    if _is_marked_killed(state_file):
-        early_cancel_note = "killed before launch"
-    elif isinstance(owner_pid, int) and owner_pid > 0 and not _pid_is_alive(owner_pid):
-        early_cancel_note = f"owner process {owner_pid} exited before launch"
-    if early_cancel_note is not None:
-        finished_at = _utc_iso()
-        _save_state("killed", exit_code=143, duration_s=0.0, finished_at=finished_at, note=early_cancel_note)
-        receipt = {
-            "run_id": run_id, "timestamp": timestamp, "finished_at": finished_at, "state": "killed",
-            "harness": resolved_harness, "provider": job["provider"], "model": job["model"],
-            "effort": job.get("effort"), "role": job["role"], "vector": job.get("vector"),
-            "brief_mode": job.get("brief_mode"), "cwd": job["cwd"],
-            "repro_dir": job.get("repro_dir"), "review_dir": job.get("review_dir"),
-            "binary": job["binary"], "argv": job["argv"], "exit_code": 143, "timed_out": False,
-            "timeout_s": timeout_s, "duration_s": 0.0, "stdout_len": 0,
-            "out_file": str(out_path) if out_path else None,
-            "log_file": str(log_path) if log_path else None, "note": early_cancel_note,
-        }
-        if receipt_path is not None:
-            _write_json_atomic(receipt_path, receipt, fail_open=True)
-        if review_dir is not None and (receipt_path is None or receipt_path.parent.resolve() != review_dir.resolve()):
-            _write_json_atomic(review_dir / f"{run_id}.receipt.json", receipt, fail_open=True)
-        return receipt, "", early_cancel_note
-
-    cancel_signal: list[int | None] = [None]
-    prev_handlers: dict[int, Any] = {}
-    handled_sigs = [signal.SIGINT, signal.SIGTERM]
-    if hasattr(signal, "SIGHUP"):
-        handled_sigs.append(signal.SIGHUP)
-
-    def _on_cancel_signal(signum: int, _frame: Any) -> None:
-        if cancel_signal[0] is None:
-            cancel_signal[0] = signum
-
-    for sig in handled_sigs:
-        try:
-            prev_handlers[sig] = signal.signal(sig, _on_cancel_signal)
-        except (OSError, ValueError):
-            pass
-
+def _run_single_attempt(
+    argv: list[str],
+    stdin_text: str | None,
+    *,
+    cwd: Path,
+    proc_env: dict[str, str],
+    deadline: float | None,
+    timeout_s: float | None,
+    owner_pid: int | None,
+    state_file: Path | None,
+    cancel_signal: list[int | None],
+    on_spawn: Any,
+) -> tuple[int, bool, bool, str | None, str, str, int | None, int | None]:
     stdin_fh = None
     stdout_fh = tempfile.TemporaryFile(mode="w+b")
     stderr_fh = tempfile.TemporaryFile(mode="w+b")
@@ -1650,11 +2070,10 @@ def _execute_prepared(job: dict[str, Any], state_dir: Path | None) -> tuple[dict
     exit_code = 1
     stdout = ""
     stderr = ""
-
     try:
-        if job.get("stdin_text") is not None:
+        if stdin_text is not None:
             stdin_fh = tempfile.TemporaryFile(mode="w+b")
-            stdin_fh.write(str(job["stdin_text"]).encode("utf-8"))
+            stdin_fh.write(str(stdin_text).encode("utf-8"))
             stdin_fh.flush()
             stdin_fh.seek(0)
 
@@ -1670,18 +2089,15 @@ def _execute_prepared(job: dict[str, Any], state_dir: Path | None) -> tuple[dict
         else:
             popen_kwargs["start_new_session"] = True
 
-        proc = subprocess.Popen(job["argv"], **popen_kwargs)
+        proc = subprocess.Popen(argv, **popen_kwargs)
         child_pgid = proc.pid if os.name != "nt" else None
-        _save_state("running", pid=proc.pid, pgid=child_pgid)
-
-        deadline = (started + float(timeout_s)) if (timeout_s is not None and float(timeout_s) > 0) else None
-        last_watch_check = started
+        on_spawn(proc.pid, child_pgid)
+        last_watch_check = time.monotonic()
 
         while True:
             rc = proc.poll()
             if rc is not None:
                 exit_code = rc
-                # Sweep any lingering background grandchildren left behind in child_pgid
                 if child_pgid is not None and _pgid_is_alive(child_pgid):
                     _terminate_process_tree(None, pgid=child_pgid, grace_s=0.3)
                 break
@@ -1731,17 +2147,251 @@ def _execute_prepared(job: dict[str, Any], state_dir: Path | None) -> tuple[dict
             _terminate_process_tree(proc.pid, pgid=child_pgid, proc=proc)
         raise
     finally:
-        for sig, prev in prev_handlers.items():
-            try:
-                signal.signal(sig, prev)
-            except (OSError, ValueError):
-                pass
         for fh in (stdin_fh, stdout_fh, stderr_fh):
             if fh is not None:
                 try:
                     fh.close()
                 except OSError:
                     pass
+    return exit_code, timed_out, killed, cancel_note, stdout, stderr, (proc.pid if proc is not None else None), child_pgid
+
+
+def _execute_prepared(job: dict[str, Any], state_dir: Path | None) -> tuple[dict[str, Any], str, str]:
+    run_id = job["run_id"]
+    resolved_harness = job["harness"]
+    cwd = Path(job["cwd"])
+    repro_dir = Path(job["repro_dir"]) if job.get("repro_dir") else None
+    review_dir = Path(job["review_dir"]) if job.get("review_dir") else None
+    checkpoint_file = Path(job["checkpoint_file"]) if job.get("checkpoint_file") else None
+    blocked_retries = int(job.get("blocked_retries") or 0)
+    out_path = Path(job["out_file"]) if job.get("out_file") else None
+    log_path = Path(job["log_file"]) if job.get("log_file") else None
+    receipt_path = Path(job["receipt_file"]) if job.get("receipt_file") else None
+    timeout_s = job.get("timeout_s")
+    owner_pid = job.get("owner_pid")
+    state_file = _state_file_for(state_dir, run_id) if state_dir is not None else None
+    sup_pgid = os.getpgrp() if os.name != "nt" else None
+
+    started = time.monotonic()
+    timestamp = _utc_iso()
+    proc_env = dict(os.environ)
+    if job.get("astack_home"):
+        proc_env["ASTACK_HOME"] = str(job["astack_home"])
+    if checkpoint_file is not None:
+        proc_env["ASTACK_CHECKPOINT_FILE"] = str(checkpoint_file)
+    if job.get("vorpal_index"):
+        proc_env["ASTACK_VORPAL_INDEX"] = str(job["vorpal_index"])
+    if job.get("vorpal_scope_policy"):
+        proc_env["VORPAL_SCOPE_POLICY"] = str(job["vorpal_scope_policy"])
+    primary_tmp_parent = review_dir or repro_dir
+    if resolved_harness == "codex" and job["role"] == "reviewer" and primary_tmp_parent is not None:
+        repro_tmp = primary_tmp_parent / ".tmp"
+        repro_tmp.mkdir(parents=True, exist_ok=True)
+        proc_env["TMPDIR"] = str(repro_tmp)
+
+    def _save_state(
+        state_name: str,
+        *,
+        pid: int | None = None,
+        pgid: int | None = None,
+        exit_code: int | None = None,
+        timed_out: bool = False,
+        duration_s: float | None = None,
+        finished_at: str | None = None,
+        note: str | None = None,
+        blocked_retries_used: int = 0,
+    ) -> None:
+        if state_file is None:
+            return
+        record: dict[str, Any] = {
+            "run_id": run_id,
+            "session_id": job.get("session_id") or "",
+            "repo_root": job.get("repo_root") or _resolve_repo_root(cwd),
+            "origin_repo_root": job.get("origin_repo_root") or job.get("repo_root") or _resolve_repo_root(cwd),
+            "state": state_name,
+            "harness": resolved_harness,
+            "provider": job["provider"],
+            "model": job["model"],
+            "effort": job.get("effort"),
+            "role": job["role"],
+            "vector": job.get("vector"),
+            "brief_mode": job.get("brief_mode"),
+            "review_mode": job.get("review_mode"),
+            "cwd": job["cwd"],
+            "repro_dir": job.get("repro_dir"),
+            "checkpoint_file": job.get("checkpoint_file"),
+            "vorpal_index": job.get("vorpal_index"),
+            "vorpal_scope_policy_set": bool(job.get("vorpal_scope_policy_set")),
+            "blocked_retries_used": blocked_retries_used,
+            "out_file": job.get("out_file"),
+            "log_file": job.get("log_file"),
+            "receipt_file": job.get("receipt_file"),
+            "pid": pid,
+            "pgid": pgid,
+            "supervisor_pid": os.getpid(),
+            "supervisor_pgid": sup_pgid,
+            "owner_pid": owner_pid,
+            "started_at": timestamp,
+            "timeout_s": timeout_s,
+            "finished_at": finished_at,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "duration_s": duration_s,
+        }
+        if note:
+            record["note"] = note
+        _write_json_atomic(state_file, record, fail_open=True)
+
+    # Guard against kill-before-launch race: if already marked killed or owner already dead, never spawn child!
+    early_cancel_note: str | None = None
+    if _is_marked_killed(state_file):
+        early_cancel_note = "killed before launch"
+    elif isinstance(owner_pid, int) and owner_pid > 0 and not _pid_is_alive(owner_pid):
+        early_cancel_note = f"owner process {owner_pid} exited before launch"
+    if early_cancel_note is not None:
+        finished_at = _utc_iso()
+        _save_state("killed", exit_code=143, duration_s=0.0, finished_at=finished_at, note=early_cancel_note)
+        receipt = {
+            "run_id": run_id, "timestamp": timestamp, "finished_at": finished_at, "state": "killed",
+            "harness": resolved_harness, "provider": job["provider"], "model": job["model"],
+            "effort": job.get("effort"), "role": job["role"], "vector": job.get("vector"),
+            "brief_mode": job.get("brief_mode"), "review_mode": job.get("review_mode"), "cwd": job["cwd"],
+            "repro_dir": job.get("repro_dir"), "review_dir": job.get("review_dir"),
+            "checkpoint_file": job.get("checkpoint_file"),
+            "vorpal_index": job.get("vorpal_index"),
+            "vorpal_scope_policy_set": bool(job.get("vorpal_scope_policy_set")),
+            "blocked_retries_used": 0,
+            "binary": job["binary"], "argv": job["argv"], "exit_code": 143, "timed_out": False,
+            "timeout_s": timeout_s, "duration_s": 0.0, "stdout_len": 0,
+            "out_file": str(out_path) if out_path else None,
+            "log_file": str(log_path) if log_path else None, "note": early_cancel_note,
+        }
+        if receipt_path is not None:
+            _write_json_atomic(receipt_path, receipt, fail_open=True)
+        if review_dir is not None and (receipt_path is None or receipt_path.parent.resolve() != review_dir.resolve()):
+            _write_json_atomic(review_dir / f"{run_id}.receipt.json", receipt, fail_open=True)
+        return receipt, "", early_cancel_note
+
+    cancel_signal: list[int | None] = [None]
+    prev_handlers: dict[int, Any] = {}
+    handled_sigs = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        handled_sigs.append(signal.SIGHUP)
+
+    def _on_cancel_signal(signum: int, _frame: Any) -> None:
+        if cancel_signal[0] is None:
+            cancel_signal[0] = signum
+
+    for sig in handled_sigs:
+        try:
+            prev_handlers[sig] = signal.signal(sig, _on_cancel_signal)
+        except (OSError, ValueError):
+            pass
+
+    deadline = (started + float(timeout_s)) if (timeout_s is not None and float(timeout_s) > 0) else None
+    blocked_retries_used = 0
+    attempt_logs: list[tuple[str, str, str]] = []
+    argv_used = list(job["argv"])
+
+    def _read_output(raw_stdout: str) -> str:
+        if out_path is not None and resolved_harness == "codex" and out_path.is_file():
+            text = out_path.read_text(encoding="utf-8")
+            if text.strip():
+                return text
+        return raw_stdout
+
+    try:
+        exit_code, timed_out, killed, cancel_note, stdout, stderr, child_pid, child_pgid = _run_single_attempt(
+            argv_used,
+            job.get("stdin_text"),
+            cwd=cwd,
+            proc_env=proc_env,
+            deadline=deadline,
+            timeout_s=timeout_s,
+            owner_pid=owner_pid,
+            state_file=state_file,
+            cancel_signal=cancel_signal,
+            on_spawn=lambda pid, pgid: _save_state("running", pid=pid, pgid=pgid, blocked_retries_used=0),
+        )
+        output_text = _read_output(stdout)
+        raw_state = "killed" if killed else ("timed_out" if timed_out else ("finished" if exit_code == 0 else "failed"))
+        effective_note = cancel_note or (_extract_failure_note(stderr, output_text) if raw_state != "finished" else None)
+        final_state = "blocked" if (raw_state == "failed" and _is_provider_blocked_note(effective_note)) else raw_state
+        attempt_logs.append((f"attempt-1 ({final_state})", stdout, stderr))
+
+        can_retry = (
+            final_state == "blocked"
+            and blocked_retries > 0
+            and not killed
+            and not timed_out
+            and not _is_marked_killed(state_file)
+            and bool(job.get("prompt_text"))
+            and (deadline is None or time.monotonic() < deadline - 1.0)
+        )
+        if can_retry:
+            if resolved_harness == "codex" and out_path is not None and out_path.is_file():
+                try:
+                    out_path.unlink()
+                except OSError:
+                    pass
+            retry_prompt = _build_blocked_retry_prompt(
+                str(job["prompt_text"]),
+                effective_note or "provider safety/content filter",
+                checkpoint_file,
+            )
+            retry_vorpal_policy = json.loads(job["vorpal_scope_policy"]) if job.get("vorpal_scope_policy") else None
+            retry_argv, retry_stdin = build_command(
+                resolved_harness,
+                job["binary"],
+                provider=job["provider"],
+                model=job["model"],
+                effort=job.get("effort") or "",
+                cwd=cwd,
+                prompt_text=retry_prompt,
+                role=job["role"],
+                system_prompt_file=Path(job["system_prompt_file"]) if job.get("system_prompt_file") else None,
+                skills_dir=Path(job["skills_dir"]) if job.get("skills_dir") else None,
+                astack_home=Path(job["astack_home"]) if job.get("astack_home") else None,
+                custom_command=job.get("custom_command"),
+                out_file=out_path if resolved_harness == "codex" else None,
+                repro_dir=repro_dir,
+                review_dir=review_dir,
+                checkpoint_file=checkpoint_file,
+                explicit_checkpoint=bool(job.get("explicit_checkpoint")),
+                vorpal_index=Path(job["vorpal_index"]) if job.get("vorpal_index") else None,
+                vorpal_scope_policy=retry_vorpal_policy,
+            )
+            blocked_retries_used = 1
+            argv_used = retry_argv
+            exit_code, timed_out, killed, cancel_note, stdout, stderr, child_pid, child_pgid = _run_single_attempt(
+                retry_argv,
+                retry_stdin,
+                cwd=cwd,
+                proc_env=proc_env,
+                deadline=deadline,
+                timeout_s=timeout_s,
+                owner_pid=owner_pid,
+                state_file=state_file,
+                cancel_signal=cancel_signal,
+                on_spawn=lambda pid, pgid: _save_state(
+                    "running",
+                    pid=pid,
+                    pgid=pgid,
+                    note="fresh-session course-correction retry after provider safety filter",
+                    blocked_retries_used=1,
+                ),
+            )
+            output_text = _read_output(stdout)
+            raw_state = "killed" if killed else ("timed_out" if timed_out else ("finished" if exit_code == 0 else "failed"))
+            effective_note = cancel_note or (_extract_failure_note(stderr, output_text) if raw_state != "finished" else None)
+            final_state = "blocked" if (raw_state == "failed" and _is_provider_blocked_note(effective_note)) else raw_state
+            attempt_logs.append((f"attempt-2-retry ({final_state})", stdout, stderr))
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
 
     duration_s = round(time.monotonic() - started, 3)
     finished_at = _utc_iso()
@@ -1749,24 +2399,22 @@ def _execute_prepared(job: dict[str, Any], state_dir: Path | None) -> tuple[dict
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "w", encoding="utf-8", newline="\n") as fh:
-            if stdout:
-                fh.write(stdout)
-                if not stdout.endswith("\n"):
-                    fh.write("\n")
-            if stderr:
-                fh.write("\n--- stderr ---\n")
-                fh.write(stderr)
+            for idx, (label, a_out, a_err) in enumerate(attempt_logs):
+                if len(attempt_logs) > 1:
+                    fh.write(f"\n=== {label} ===\n" if idx > 0 else f"=== {label} ===\n")
+                if a_out:
+                    fh.write(a_out)
+                    if not a_out.endswith("\n"):
+                        fh.write("\n")
+                if a_err:
+                    fh.write("\n--- stderr ---\n")
+                    fh.write(a_err)
 
-    output_text = stdout
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        if resolved_harness == "codex" and out_path.is_file() and out_path.read_text(encoding="utf-8").strip():
-            output_text = out_path.read_text(encoding="utf-8")
-        else:
+        if not (resolved_harness == "codex" and out_path.is_file() and out_path.read_text(encoding="utf-8").strip()):
             out_path.write_text(stdout, encoding="utf-8")
 
-    final_state = "killed" if killed else ("timed_out" if timed_out else ("finished" if exit_code == 0 else "failed"))
-    effective_note = cancel_note or (_extract_failure_note(stderr, output_text) if final_state != "finished" else None)
     receipt = {
         "run_id": run_id,
         "timestamp": timestamp,
@@ -1779,11 +2427,16 @@ def _execute_prepared(job: dict[str, Any], state_dir: Path | None) -> tuple[dict
         "role": job["role"],
         "vector": job.get("vector"),
         "brief_mode": job.get("brief_mode"),
+        "review_mode": job.get("review_mode"),
         "cwd": job["cwd"],
         "repro_dir": job.get("repro_dir"),
         "review_dir": job.get("review_dir"),
+        "checkpoint_file": job.get("checkpoint_file"),
+        "vorpal_index": job.get("vorpal_index"),
+        "vorpal_scope_policy_set": bool(job.get("vorpal_scope_policy_set")),
+        "blocked_retries_used": blocked_retries_used,
         "binary": job["binary"],
-        "argv": job["argv"],
+        "argv": argv_used,
         "exit_code": exit_code,
         "timed_out": timed_out,
         "timeout_s": timeout_s,
@@ -1812,13 +2465,14 @@ def _execute_prepared(job: dict[str, Any], state_dir: Path | None) -> tuple[dict
         final_state = "killed"
     _save_state(
         final_state,
-        pid=proc.pid if proc is not None else None,
+        pid=child_pid,
         pgid=child_pgid,
         exit_code=exit_code,
         timed_out=timed_out,
         duration_s=duration_s,
         finished_at=finished_at,
         note=effective_note,
+        blocked_retries_used=blocked_retries_used,
     )
     if state_dir is not None:
         _prune_old_runs(state_dir)
@@ -1835,9 +2489,14 @@ def cmd_run(args) -> int:
             role=args.role,
             vector=args.vector,
             brief_mode=getattr(args, "brief_mode", "") or "",
+            review_mode=getattr(args, "review_mode", "") or "",
             cwd_raw=args.cwd,
             repro_dir_raw=args.repro_dir,
             review_dir_raw=args.review_dir,
+            checkpoint_file_raw=getattr(args, "checkpoint_file", None),
+            vorpal_index_raw=getattr(args, "vorpal_index", None),
+            vorpal_scope_policy_raw=getattr(args, "vorpal_scope_policy", None),
+            blocked_retries=int(getattr(args, "blocked_retries", 1)),
             prompt_text=args.prompt,
             prompt_file=args.prompt_file,
             system_prompt_file=args.system_prompt_file,
@@ -1856,7 +2515,7 @@ def cmd_run(args) -> int:
         return 2
 
     if args.dry_run:
-        preview = {k: v for k, v in job.items() if k != "stdin_text"}
+        preview = {k: v for k, v in job.items() if k not in ("stdin_text", "prompt_text", "vorpal_scope_policy")}
         preview["uses_stdin"] = job.get("stdin_text") is not None
         if args.as_json:
             print(json.dumps(preview, indent=2))
@@ -1907,8 +2566,13 @@ def _spawn_prepared(job: dict[str, Any], state_dir: Path) -> dict[str, Any]:
         "role": job["role"],
         "vector": job.get("vector"),
         "brief_mode": job.get("brief_mode"),
+        "review_mode": job.get("review_mode"),
         "cwd": job["cwd"],
         "repro_dir": job.get("repro_dir"),
+        "checkpoint_file": job.get("checkpoint_file"),
+        "vorpal_index": job.get("vorpal_index"),
+        "vorpal_scope_policy_set": bool(job.get("vorpal_scope_policy_set")),
+        "blocked_retries_used": 0,
         "out_file": job["out_file"],
         "log_file": job["log_file"],
         "receipt_file": job["receipt_file"],
@@ -1961,6 +2625,9 @@ def _spawn_prepared(job: dict[str, Any], state_dir: Path) -> dict[str, Any]:
         "effort": job.get("effort"),
         "role": job["role"],
         "vector": job.get("vector"),
+        "checkpoint_file": job.get("checkpoint_file"),
+        "vorpal_index": job.get("vorpal_index"),
+        "vorpal_scope_policy_set": bool(job.get("vorpal_scope_policy_set")),
         "out_file": job["out_file"],
         "log_file": job["log_file"],
         "receipt_file": job["receipt_file"],
@@ -1979,9 +2646,14 @@ def cmd_spawn(args) -> int:
             role=args.role,
             vector=args.vector,
             brief_mode=getattr(args, "brief_mode", "") or "",
+            review_mode=getattr(args, "review_mode", "") or "",
             cwd_raw=args.cwd,
             repro_dir_raw=args.repro_dir,
             review_dir_raw=args.review_dir,
+            checkpoint_file_raw=getattr(args, "checkpoint_file", None),
+            vorpal_index_raw=getattr(args, "vorpal_index", None),
+            vorpal_scope_policy_raw=getattr(args, "vorpal_scope_policy", None),
+            blocked_retries=int(getattr(args, "blocked_retries", 1)),
             prompt_text=args.prompt,
             prompt_file=args.prompt_file,
             system_prompt_file=args.system_prompt_file,
@@ -2000,7 +2672,7 @@ def cmd_spawn(args) -> int:
         return 2
 
     if args.dry_run:
-        preview = {k: v for k, v in job.items() if k != "stdin_text"}
+        preview = {k: v for k, v in job.items() if k not in ("stdin_text", "prompt_text", "vorpal_scope_policy")}
         preview["uses_stdin"] = job.get("stdin_text") is not None
         preview["state_dir"] = str(state_dir)
         if args.as_json:
@@ -2411,9 +3083,14 @@ def cmd_batch(args) -> int:
                 role=str(spec.get("role") or "reviewer"),
                 vector=str(spec.get("vector") or ""),
                 brief_mode=str(spec.get("brief_mode") or ""),
+                review_mode=str(spec.get("review_mode") or ""),
                 cwd_raw=spec.get("cwd"),
                 repro_dir_raw=spec.get("repro_dir"),
                 review_dir_raw=spec.get("review_dir"),
+                checkpoint_file_raw=spec.get("checkpoint_file"),
+                vorpal_index_raw=spec.get("vorpal_index") if spec.get("vorpal_index") is not None else getattr(args, "vorpal_index", None),
+                vorpal_scope_policy_raw=spec.get("vorpal_scope_policy") if spec.get("vorpal_scope_policy") is not None else getattr(args, "vorpal_scope_policy", None),
+                blocked_retries=int(spec["blocked_retries"]) if "blocked_retries" in spec and spec["blocked_retries"] is not None else int(getattr(args, "blocked_retries", 1)),
                 prompt_text=spec.get("prompt"),
                 prompt_file=spec.get("prompt_file"),
                 system_prompt_file=spec.get("system_prompt_file"),
@@ -2433,7 +3110,7 @@ def cmd_batch(args) -> int:
         return 2
 
     if args.dry_run:
-        previews = [{k: v for k, v in j.items() if k != "stdin_text"} for j in prepared_jobs]
+        previews = [{k: v for k, v in j.items() if k not in ("stdin_text", "prompt_text", "vorpal_scope_policy")} for j in prepared_jobs]
         if args.as_json:
             print(json.dumps({"dry_run": True, "state_dir": str(state_dir), "jobs": previews}, indent=2))
         else:
@@ -2528,6 +3205,7 @@ def _add_dispatch_target_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--role", choices=("lead", "worker", "reviewer", "researcher"), default="reviewer")
     p.add_argument("--vector", default="", help="assigned review vector (recorded in receipt)")
     p.add_argument("--brief-mode", default="", help="assigned review brief mode (standard|gap_brief|standard_with_gap_focus; recorded in receipt)")
+    p.add_argument("--review-mode", default="", help="assigned review cohort mode (blind|discovery; recorded in receipt)")
     p.add_argument("--cwd", help="working directory / isolated worktree path")
     p.add_argument(
         "--repro-dir",
@@ -2536,6 +3214,25 @@ def _add_dispatch_target_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--review-dir",
         help="writable folder OUTSIDE --cwd (e.g. ~/.astack/<project>/reviews/<date_time>/) for review artifacts and audit receipts",
+    )
+    p.add_argument(
+        "--checkpoint-file",
+        help="durable per-slot checkpoint log path (auto-allocated under ~/.astack/<project>/reviews/checkpoints/<vector>_YYYY_mm_dd_HH_MM.log for reviewer/worker when omitted)",
+    )
+    p.add_argument(
+        "--vorpal-index",
+        help="path to Vorpal index directory (sets ASTACK_VORPAL_INDEX; auto-detected from <cwd>/.vorpal/index when settings.json has vorpal.enabled=true)",
+    )
+    p.add_argument(
+        "--vorpal-scope-policy",
+        help="JSON object or @file path for VORPAL_SCOPE_POLICY (validated strictly as a JSON object)",
+    )
+    p.add_argument(
+        "--blocked-retries",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="max fresh-session course-correction retries on provider safety/content filter block (0 or 1; default: 1)",
     )
     p.add_argument("--prompt", help="inline prompt text")
     p.add_argument("--prompt-file", help="file containing prompt text")
@@ -2567,9 +3264,10 @@ def main(argv: list[str] | None = None) -> int:
     p_harnesses = sub.add_parser("harnesses", help="list supported harnesses and detected CLI binaries")
     p_harnesses.add_argument("--json", action="store_true", dest="as_json")
 
-    p_check = sub.add_parser("check-pool", help="check reachability of every entry in reviewer_pool")
+    p_check = sub.add_parser("check-pool", help="check reachability of every entry in reviewer_pool, worker_pool, or researcher_pool")
     p_check.add_argument("--settings", help="path to settings.json (default: ~/.config/astack/settings.json)")
     p_check.add_argument("--pool-json", help="inline JSON list or settings object")
+    p_check.add_argument("--role", choices=("reviewer", "worker", "researcher", "all"), default="reviewer", help="which pool to check (default: reviewer)")
     p_check.add_argument("--host", help="current host harness name (claude|codex|agy|cursor|devin|pi)")
     p_check.add_argument("--json", action="store_true", dest="as_json")
 
@@ -2584,6 +3282,9 @@ def main(argv: list[str] | None = None) -> int:
     p_batch.add_argument("--settings", help="default settings.json path for pool approval and role timeouts")
     p_batch.add_argument("--session", default="", help="host session ID owning this wave")
     p_batch.add_argument("--owner-pid", type=int, default=None, help="owning Lead PID (auto-detected if omitted; 0 disables)")
+    p_batch.add_argument("--vorpal-index", help="default Vorpal index directory for jobs that omit vorpal_index")
+    p_batch.add_argument("--vorpal-scope-policy", help="default VORPAL_SCOPE_POLICY JSON object or @file path for jobs that omit vorpal_scope_policy")
+    p_batch.add_argument("--blocked-retries", type=int, choices=(0, 1), default=1, help="default max fresh-session retries on provider safety block (0 or 1; default: 1)")
     p_batch.add_argument("--state-dir", help="override cross-harness run registry directory")
     p_batch.add_argument("--timeout", type=float, help="optional overall wait timeout in seconds")
     p_batch.add_argument("--poll-interval", type=float, default=0.5, help="status poll interval in seconds (default: 0.5)")

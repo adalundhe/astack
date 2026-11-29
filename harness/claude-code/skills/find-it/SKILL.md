@@ -52,6 +52,8 @@ Reduce the confirmed failure to the smallest standalone repro before proposing a
 
 ## 5. Narrow the root cause with runtime evidence
 
+- **Code-graph narrowing** (**vorpal**, optional): locate candidates via conjunction `search` and enclosing-symbol `text_search`. Trace `reachable`, `data_flow`, and `observed` runtime stacks when ingested. Check `similar` (or edge `similar_to` via `reachable --relations similar_to` / `query`) for sibling bugs. Fall back to `rg` and `git` when absent.
+
 - **Binary search & `git bisect`:** halve history (`git bisect run`) or execution paths with the shrunk repro.
   - **Flaky repros:** never trust one clean run or raw point estimates. Compute a conservative 95% lower confidence bound $p_{\text{low}}$ on the measured failure rate $k/m$ (e.g., Clopper–Pearson: $3/20$ gives $p_{\text{low}} \approx 0.032$, needing $\sim 93$ clean runs at $\alpha=0.05$, not $19$). Across a $K$-step bisect ($K \approx \lceil\log_2 N\rceil$), control family-wise error with per-step $\alpha_{\text{step}} = \alpha / K$ (or $\alpha / (2K)$ two-sided): $n \ge \lceil \ln(\alpha_{\text{step}})/\ln(1-p_{\text{low}}) \rceil$. Any single failure marks `bad`.
   - **Performance regressions:** bisect with interleaved alternating `(good, candidate)` runs sized from baseline median and $\sigma$ (**benchmarking**), applying per-step $\alpha / (2K)$ across $K$ bisect steps before marking a commit `good` or `bad`.
@@ -68,6 +70,6 @@ Hand off the shrunk repro, root cause (`file:line`), evidence, and **rejected th
 - every rejected theory is recorded with its disproof evidence;
 - all `<file>_DEBUG_<shorthash>.<type>` files and temporary hooks are cleaned up.
 
-Referenced skills: `bugbash` (`${CLAUDE_SKILL_DIR}/../bugbash/SKILL.md`), `benchmarking` (`${CLAUDE_SKILL_DIR}/../benchmarking/SKILL.md`), `net-trace` (`${CLAUDE_SKILL_DIR}/../net-trace/SKILL.md`), `challenge` (`${CLAUDE_SKILL_DIR}/../challenge/SKILL.md`), `fix-it` (`${CLAUDE_SKILL_DIR}/../fix-it/SKILL.md`), `cleanup` (`${CLAUDE_SKILL_DIR}/../cleanup/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `bugbash` (`${CLAUDE_SKILL_DIR}/../bugbash/SKILL.md`), `benchmarking` (`${CLAUDE_SKILL_DIR}/../benchmarking/SKILL.md`), `net-trace` (`${CLAUDE_SKILL_DIR}/../net-trace/SKILL.md`), `vorpal` (`${CLAUDE_SKILL_DIR}/../vorpal/SKILL.md`), `challenge` (`${CLAUDE_SKILL_DIR}/../challenge/SKILL.md`), `fix-it` (`${CLAUDE_SKILL_DIR}/../fix-it/SKILL.md`), `cleanup` (`${CLAUDE_SKILL_DIR}/../cleanup/SKILL.md`). Read any cited skill file before acting when its trigger applies.
 
 <!-- Adapts pstack's bug-fix, live-symptom, and profile diagnosis playbooks (MIT, Copyright (c) 2026 Lauren Tan). See NOTICE.md. -->

@@ -40,7 +40,7 @@ Cut context-blind false flags before judging code.
 
 ## 3. Reviewer rules: real blockers only, zero noise
 
-1. **Read surrounding docs, code, tooling, and environment first (**rtfm**).** Verify how local tools, build scripts, and documented conventions actually work before flagging anything.
+1. **Read surrounding docs, code, tooling, and environment first (**rtfm**).** Verify how local tools, build scripts, and documented conventions actually work before flagging anything. When **vorpal** is installed, check `coverage` first. Run CLI `vorpal graph impact --since <ref> --format lean` (CLI `impact` ignores `--changed-since` and `--within`). Use `--changed-since` and `--within` on `callers`, `search`, and other verbs. Fall back to `rg` and `git` when absent.
 2. **Raise only real blockers (`P0–P2`)** against:
    - known architectural choices and tradeoffs,
    - known issues or regressions, or
@@ -70,4 +70,4 @@ Cut context-blind false flags before judging code.
 2. Never leak internal harness state (model rosters, `reviewer_pool`, `settings.json`, worktree paths, or `[rule: ...]` tags).
 3. Clean up scratch workspaces (**cleanup**) and sweep outputs for secrets (**no-leaked-secrets**).
 
-Referenced skills: `review` (`${CLAUDE_SKILL_DIR}/../review/SKILL.md`), `rtfm` (`${CLAUDE_SKILL_DIR}/../rtfm/SKILL.md`), `lookup` (`${CLAUDE_SKILL_DIR}/../lookup/SKILL.md`), `analyze-environment` (`${CLAUDE_SKILL_DIR}/../analyze-environment/SKILL.md`), `lead` (`${CLAUDE_SKILL_DIR}/../lead/SKILL.md`), `slates` (`${CLAUDE_SKILL_DIR}/../slates/SKILL.md`), `prove-it` (`${CLAUDE_SKILL_DIR}/../prove-it/SKILL.md`), `wat` (`${CLAUDE_SKILL_DIR}/../wat/SKILL.md`), `cleanup` (`${CLAUDE_SKILL_DIR}/../cleanup/SKILL.md`), `no-leaked-secrets` (`${CLAUDE_SKILL_DIR}/../no-leaked-secrets/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `review` (`${CLAUDE_SKILL_DIR}/../review/SKILL.md`), `rtfm` (`${CLAUDE_SKILL_DIR}/../rtfm/SKILL.md`), `lookup` (`${CLAUDE_SKILL_DIR}/../lookup/SKILL.md`), `analyze-environment` (`${CLAUDE_SKILL_DIR}/../analyze-environment/SKILL.md`), `lead` (`${CLAUDE_SKILL_DIR}/../lead/SKILL.md`), `slates` (`${CLAUDE_SKILL_DIR}/../slates/SKILL.md`), `vorpal` (`${CLAUDE_SKILL_DIR}/../vorpal/SKILL.md`), `prove-it` (`${CLAUDE_SKILL_DIR}/../prove-it/SKILL.md`), `wat` (`${CLAUDE_SKILL_DIR}/../wat/SKILL.md`), `cleanup` (`${CLAUDE_SKILL_DIR}/../cleanup/SKILL.md`), `no-leaked-secrets` (`${CLAUDE_SKILL_DIR}/../no-leaked-secrets/SKILL.md`). Read any cited skill file before acting when its trigger applies.

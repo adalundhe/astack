@@ -20,16 +20,20 @@ Code review fails in two opposite ways: trusting vibes (*"looks good to me"*) or
 
 ```mermaid
 flowchart LR
-  Diff["Branch diff & repo context"] --> Score["astack-review-ledger score\n(Additive Bayesian risk + gap_mass)"]
-  Diff --> AgentFeat["Agent diff audit\n(contract/meaning features + native seams)"]
+  Diff["Branch diff & repo context"] --> Manifest["Neutral Change Manifest\n(facts only, no bug hints)"]
+  Diff --> Score["astack-review-ledger score\n(Additive Bayesian risk + gap_mass)"]
+  Diff --> AgentFeat["Agent diff audit\n(contract/meaning features + Wave-1 oracles)"]
   AgentFeat --> Score
-  Outcomes["~/.astack/.../scorer_outcomes.jsonl\n(past verified hits & misses)"] --> Ledger["astack-review-ledger\n(Dynamic switching weights + wave budget)"]
+  Outcomes["~/.astack/.../scorer_outcomes.jsonl"] --> Ledger["astack-review-ledger\n(Dynamic gap weights, branch hazard, atom cov)"]
   Score --> Ledger
-  Ledger -->|"standard vectors"| Blind["Blind read-only reviewers"]
-  Ledger -->|"gap_brief slots"| Infielder["Contrastive gap-brief reviewer"]
-  Blind & Infielder --> Verify["Rerun repros & check fix-equivalence"]
+  Manifest --> Blind
+  Ledger -->|"Wave 1 blind + gap_brief"| Blind["Blind reviewers + Wave-1 oracles"]
+  Blind --> Verify["Rerun repros, check fix-equivalence,\nrecord AUDITED/UNAUDITED atoms"]
+  Verify -->|"D > 0 families"| Amplify["Bug-family oracle workers\n(differential/property sweeps)"]
+  Verify -->|"Wave 2 discovery / split_into"| Disc["Exclusion-guided discovery reviewers\n(skip proven bugs, hit unaudited atoms)"]
+  Amplify & Disc --> Verify
   Verify -->|"append outcome_record"| Outcomes
-  Verify -->|"D > 0 / saturation / brackets"| Ship["Fix blockers or ship cleanly"]
+  Verify -->|"saturated / clean / brackets"| Ship["Fix blockers or ship cleanly"]
 ```
 
 ---
@@ -54,6 +58,8 @@ Before diving into the formulas, here is what every term means in everyday langu
 - **Fix-equivalence & capture-recapture:** two reviewers found the "same bug" only if one minimal fix makes **both** repros pass. Counting how many bugs two or more blind models both caught vs. caught alone lets us estimate how many bugs of similar detectability are still hiding—just like ecologists estimating fish in a lake by tag-and-release.
 - **Risk-scaled Wave 1 (`risk_concentration`):** Wave 1 is greedy and never capped at 2. The highest-risk vector anchors the pool scale ($P$ models) and every other vector contributes proportionally to its share relative to the top vector ($C_{\text{risk}} = \sum_V s^{\text{eff}}_V / \max s^{\text{eff}}$), so high-risk vectors immediately get 3–4 models while low-risk vectors don't waste the entire pool.
 - **Returned slots, parallel expansion & recharge:** when a vector finishes clean (`action: "stop"`), its slots return (`returned_slots`) to free concurrency. When a vector uncovers verified bugs (`D > 0`), finding bugs *confirms* we need more capacity: Wave 2 expands in parallel in proportion to capture-recapture's `estimated_unfound` (all remaining unused models when overlap is zero) and automatically **recharges** budget for those active unsaturated vectors (`recharged_slots`, bounded by optional `max_budget_minutes`), while clean waves never mint free budget.
+- **Branch-calibrated stopping (`branch_expected_unfound`) & `audited_atoms`:** on large bug-heavy branches, `D = 0` sibling vectors do not close blindly at `k = 2`. Reviewers report `AUDITED` vs. `UNAUDITED` atoms (`audited_atoms`), keeping unread commits at $k_c = 0$ ($M(0) = 1$). Using branch-wide verified blockers $D_{\text{branch}}$, the ledger estimates each `D = 0` vector's expected unfound bugs $\hat{U}_V$ via a level-invariant Gamma–Poisson posterior and keeps it open whenever $\hat{U}_V \ge 1$ or unread atoms remain.
+- **Two-cohort `blind` → `discovery` mode, bug-family amplification & adaptive `split_into`:** Wave 1 stays strictly `blind` for valid capture-recapture. Once `k_blind >= 2` surfaces disjoint singletons, Wave 2 switches to exclusion-guided `discovery` mode (skipping already-proven bugs while staying blind to peer Wave-2 reviewers so residual capture-recapture stays valid) paired with executable **bug-family amplification oracles** (`oracle_amplification_recommended`) and an upfront **neutral Change Manifest**. When a hot or unread multi-atom vector exhausts the model pool (`split_recommended: true`), Lead splits it via `split_into` into disjoint child sub-vectors to reset the pool without double-counting risk mass.
 
 ---
 
@@ -170,7 +176,7 @@ When anchored reading miss sits high (e.g. near `0.80`), adding more reading wav
 Wave 1 is **never capped at 2 reviewers** — it is a direct, greedy reflection of risk:
 - **Risk-scaled Wave-1 demand (zero arbitrary constants):** Let $r_V = s^{\text{eff}}(V) / \max_j s^{\text{eff}}(j) \in (0, 1]$ measure each vector's risk relative to the highest-risk vector, and let $C_{\text{risk}} = \sum_{V=1}^{M} r_V \in [1, M]$ be the change's effective risk concentration. Wave 1's risk-proportional slot demand is:
   $$S_{\text{wave1}} = \max\!\Big(M,\; \min\!\big(M \cdot P,\; \lceil P \cdot C_{\text{risk}} \rceil\big)\Big)$$
-  The top-risk vector anchors the pool scale ($P$ models) while lower-risk vectors contribute proportionally. Wave 1 allocates up to $\min(B,\; W_{\text{cap}},\; S_{\text{wave1}})$ slots **purely greedily** by $s^{\text{eff}}(V) \cdot [M_{\text{alloc}}(k) - M_{\text{alloc}}(k+1)] / \text{cost}$ (100% level-invariant). Optional `budget.wave_budget_minutes` and `budget.max_wave_reviewers` act strictly as ceilings — they never override risk scaling upward. When `residual_target` is set, each vector stops taking slots the moment its expected residual risk meets target.
+  The top-risk vector anchors the pool scale ($P$ models) while lower-risk vectors contribute proportionally. Wave 1 allocates up to $\min(B,\; W_{\text{cap}},\; S_{\text{wave1}})$ slots **purely greedily** by $s^{\text{eff}}(V) \cdot [M_{\text{alloc}}(k) - M_{\text{alloc}}(k+1)] / \text{cost}$ (100% level-invariant). `budget` is optional—omit it unless the user or `settings.json` sets an explicit time/cost cap (never invent an arbitrary `budget_minutes` or `max_wave_reviewers` ceiling that starves Wave 1 below $S_{\text{wave1}}$). Optional `budget.wave_budget_minutes` and `budget.max_wave_reviewers` act strictly as ceilings — they never override risk scaling upward. When `residual_target` is set, each vector stops taking slots the moment its expected residual risk meets target.
 - **Post-wave returned capacity, parallel secondary expansion, and evidence-driven recharge:** After Wave 1 finishes, real findings reshape capacity automatically:
   1. **Completed clean vectors return capacity:** any vector that closes (`action: "stop"`) leaves the active wave immediately (`returned_slots`), returning its concurrent slots to vectors that still need work.
   2. **Parallel capture-recapture expansion on `D > 0`:** when models agree unanimously on a small count (`zero_singletons`), Wave 2 dispatches `1` confirming model. When models are still uncovering **disjoint singletons** (`models_still_finding_new_bugs`), Wave 2 expands in parallel—dispatching all remaining unused models when overlap is zero (`informative: false` or unbounded CI), or `min(unused, ceil(estimated_unfound))` when overlap bounds the estimate.
@@ -180,7 +186,7 @@ Wave 1 is **never capped at 2 reviewers** — it is a direct, greedy reflection 
 
 ---
 
-## 4. Stopping when bugs are found (`capture.py`)
+## 4. Stopping, discovery cohorts, and large-changeset depth (`capture.py` + `engine.py`)
 
 Only **verified, fix-equivalent `P0–P2` blockers** count in stopping math (`P3–P5` suggestions and nits are reported cleanly to workers and users without triggering extra review rounds). Two findings count as the same bug only when one minimal fix makes **both** standalone repros pass (`fix_verified: true`), never by similar wording.
 
@@ -188,6 +194,12 @@ When $D > 0$ blockers are found on a vector:
 - **At $k = 2$ independent models:** Chapman's estimator plus the **exact hypergeometric tail probability** `p_at_least_one_unfound` (the exact chance that at least one bug of similar detectability was missed by both models, even when both found the exact same 1 bug—which distinguishes `unanimous_small_count_needs_capture_recapture_check` from `models_still_finding_new_bugs`).
 - **At $k \ge 3$ independent models:** Burnham–Overton Jackknife $M_h$ plus continuous Beta–Binomial $M_h$ bounds.
 - **No hardcoded 95% cutoff:** by default, `confidence_alpha` is `null` (no baked-in `Z_95` magic constant), reporting exact probabilities directly. If a caller explicitly requests a significance level `confidence_alpha`, quantiles are derived on demand from `statistics.NormalDist().inv_cdf(...)`.
+- **Two-cohort `blind` → `discovery` isolation (zero overlap corruption):** Wave 1 (`k_blind < 2` and unanimous small-count checks) runs strictly `blind`. Once `k_blind >= 2` uncovers disjoint singletons (`models_still_finding_new_bugs`) or lead-proven `known_blockers` need deeper sweeps, Wave 2 switches to `review_mode: "discovery"`, passing `exclude_known_blockers` (Wave-1 blind bugs, `known_blockers`, and any split-ancestor bugs) so reviewers skip already-proven bugs and hunt net-new defects while remaining blind to each other. Capture-recapture runs strictly on the residual `discovery` cohort subtracting that same exclusion set automatically (even if `excluded_blockers` was omitted on a review entry); 2+ clean `discovery` models with zero unread atoms close as `discovery_cohort_clean_fix_and_rereview`.
+- **Wave-1 executable oracles & post-Wave-1 bug-family amplification (`stateful_seam`, `oracle_checked`):** on Wave 1 (`k == 0`, `D == 0`), any active unseamed risky vector with `stateful_seam: true` (format transitions, WAL/persistence, lock/drop boundaries, parsers, resource limits) or above-mean effective risk share ($s^{\text{eff}}(V) \ge 1/M$) emits `wave1_oracle_recommended: true` in `advisory_actions` so Lead launches fast repo-native executable checks alongside Wave-1 blind reviewers. Whenever `D > 0` on a vector with no linked `seam` and `oracle_checked: false`, `advisory_actions` flags `oracle_amplification_recommended` to sweep the whole bug family in parallel with Wave 2.
+- **Partition-invariant branch-calibrated `D = 0` stopping & canonical `atom_masses` / `audited_atoms` coverage:** `astack-review-ledger score` emits canonical `<commit>:<file>` `atom_masses` (matching `gap_atoms`) alongside commit-grouped `commit_masses`. Each review's `audited_atoms` resolves exact `commit:file` IDs, bare file paths (when `atom_masses` is present), and unambiguous commit SHAs, and **fails validation (exit `2`)** on any unmatched entry instead of silently recording `0%` coverage. Unaudited atoms stay at $k_a = 0$ ($M(0) = 1.0$) before commit-level $\phi$-clustering in both `residual_risk` and the branch's empirical Gamma–Poisson posterior:
+  $$\hat{\lambda}_{\text{eff}} = \frac{D_{\text{branch}}}{\sum_{V, c} s_{V,c}\, c(k_{V,c})}, \qquad \hat{U}_V = \sum_{c \in V} \frac{\hat{\lambda}_{\text{eff}}\, R_{V,c}}{1 + \phi_V\, \hat{\lambda}_{\text{eff}}\, E_{V,c}}$$
+  On clean branches ($D_{\text{branch}} = 0$), $\hat{U}_V = 0$ (zero extra spend; vectors with `unaudited_atoms` stay open within existing budget and never close as `independent_models_clean`). On bug-heavy branches ($D_{\text{branch}} > 0$), the ledger enforces $\sum_{V \in \text{closed clean}} \hat{U}_V < 1.0$ by closing smallest-$\hat{U}_V$ `D = 0` vectors first (grouping ties symmetrically) and holding the highest-hazard `D = 0` vectors open (`branch_hazard_held: true`, `branch_empirical_hazard_above_one_bug`, eligible for recharge within hard `max_budget_minutes`). Slicing a branch into 10 smaller vectors instead of 4 can never dilute expected unfound bugs below the `1.0`-bug gate.
+- **Adaptive sub-vector splitting (`split_into`) & neutral Change Manifest:** when a multi-atom (`len(atom_masses) >= 2`) vector hits `pool_exhausted` with open singletons, unread atoms, unrun gap briefs (`gap_brief_unrun_pool_exhausted`), or $\hat{U}_V \ge 1$, the ledger sets `split_recommended: true` and lists `split_focus_atoms`. Splitting via `split_into` validates an **exact disjoint partition** of parent atoms with strict shrinkage and acyclicity (exit `2` on dropped parent atoms, foreign atoms, sibling overlap, non-shrinkage, or cycles), excludes split parents from `change_mass` / `change_risk` (zero double-counting), preserves parent `landing_blocked` when parent bugs exist, rolls up split subtrees (including all parent and child bugs) into root-level `outcome_record` and inline calibration, and resets the model pool per child (`blind` on unread child atoms; persistent `discovery` skipping all ancestor bugs on partially read child atoms). On large diffs, an upfront strictly factual `change-manifest.md` cuts redundant reviewer orientation without anchoring.
 
 ---
 

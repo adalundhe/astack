@@ -17,6 +17,7 @@ Decompose work top-down into nested components. Build, review, and merge bottom-
    - **Stopping criterion:** the smallest verifiable, testable, documentable unit deliverable fast on its own (a class, pure function, UI control, or single IaC module).
    - **Don't over-split.** Stop when another split creates code that cannot stand, test, or document alone.
 3. **Define contracts before building.** Every parent sets interfaces, data shapes, and disjoint writable paths (**data-structures-first**). Put shared types or schemas in a **Wave 0 foundation leaf** that lands first, because siblings drift without a frozen contract.
+   - When **vorpal** is available, derive bottom-up waves from `architecture`, `importers`, and `reachable`. Pin `VORPAL_SCOPE_POLICY` per lane. Fall back to `rg` and `git` when absent.
 4. **Write and review the tree.** Save a Mermaid diagram and one self-contained task spec per node in the program folder. Audit the tree with `astack:reviewer` (**review**) for completeness, tight leaves, disjoint paths, and reachable contracts before Wave 0 starts.
 
 ## 2. Build, review, and merge bottom-up in waves

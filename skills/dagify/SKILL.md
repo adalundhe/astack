@@ -42,6 +42,7 @@ Fill every task's fields:
 
 1. **Draw edges sparingly,** because every extra edge serializes parallel work. Add an edge only when task B needs task A's output or both write the same file or interface (`no-shared-writes`). Order failing test before fix, deletion before reshape, and baseline before optimization.
 2. **Parallelize independent tasks** up to machine capacity (`no-picked-constants`). Follow **lead** for isolated workspaces (**slates** or git worktrees), read-only reviewer separation, watch-and-swap clocks, and cross-harness delegation (`astack-dispatch`).
+   - When **vorpal** is available, use `architecture`, `impact`, and `reachable` to partition disjoint `Writable paths`. Pin `VORPAL_SCOPE_POLICY` per worker lane. Fall back to `rg` and `git` when absent.
 3. **Write the graph** in the program folder (or requested path): every task with its fields, explicit edges, and a Mermaid diagram. Each task must work directly as a worker brief.
 
 ## 4. Review the plan before starting

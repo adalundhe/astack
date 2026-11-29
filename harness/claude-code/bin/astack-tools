@@ -2,13 +2,17 @@
 """Install, inspect, link, load, and run astack's Python automation stack (taskex, orchestral, werkflow + werkflow-modules).
 
 Usage:
-  astack-tools doctor [--venv DIR] [--json]
+  astack-tools doctor [--venv DIR] [--check-updates] [--json]
   astack-tools init-home [--dry-run] [--json]
+  astack-tools install-vorpal [--dest PATH] [--upgrade] [--check] [--enable-encoder semantic-f16|semantic-f32] [--api-url URL] [--dry-run] [--json]
+  astack-tools vorpal index [REPO] [--out DIR] [--external] [--project SLUG] [--tier learned|lexical] [--verify] [--settings PATH] [--dry-run] [--json]
+  astack-tools vorpal configure-mcp [--mode projects|per-repo|cli-only] [--profile full|analysis|scout|local] [--harness HARNESS ...] [--vorpal-bin PATH] [--enroll PATH ...] [--repo DIR] [--settings PATH] [--dry-run] [--json]
   astack-tools lessons path PROJECT [LESSON] [--ensure]
   astack-tools lessons list [--project PROJECT] [--related PROJECT] [--keyword TERM] [--status active|tentative|superseded|all] [--json]
   astack-tools arch path PROJECT [NUMBER | --next] [--ensure]
   astack-tools arch list [--project PROJECT] [--json]
   astack-tools reviews path PROJECT [DATE_TIME | --new] [--ensure]
+  astack-tools reviews checkpoint PROJECT VECTOR [--ensure]
   astack-tools reviews list [--project PROJECT] [--limit N] [--json]
   astack-tools repros path PROJECT [REPRO] [--ensure]
   astack-tools repros list [--project PROJECT] [--json]
@@ -41,6 +45,8 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import glob
+import hashlib
+import hmac
 import json
 import os
 import platform
@@ -50,8 +56,18 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    tomllib = None  # type: ignore[assignment]
 
 CORE_PACKAGES = ("taskex", "orchestral", "werkflow")
 STANDARD_MODULES = (
@@ -527,6 +543,82 @@ def cmd_reviews_path(args) -> int:
     return 0
 
 
+def _sanitize_checkpoint_vector(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("vector must not be empty")
+    if ".." in raw:
+        raise ValueError(f"invalid vector {raw!r}: path traversal '..' is not allowed")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("._-")
+    if not slug:
+        raise ValueError(f"invalid vector {raw!r}: must contain at least one ASCII letter or digit")
+    if len(slug) > MAX_LESSON_SLUG_LEN:
+        slug = slug[:MAX_LESSON_SLUG_LEN].rstrip("._-") or "vector"
+    if slug.split(".", 1)[0].lower() in _WINDOWS_RESERVED_NAMES:
+        slug = f"v-{slug}"
+    return slug
+
+
+def _reserve_checkpoint_path(checkpoints_dir: Path, vec_slug: str, ts: str, *, create: bool) -> Path:
+    suffix = 1
+    while suffix < 10000:
+        stem = f"{vec_slug}_{ts}" if suffix == 1 else f"{vec_slug}_{ts}_{suffix}"
+        candidate = checkpoints_dir / f"{stem}.log"
+        if not create:
+            if not candidate.exists():
+                return candidate
+            suffix += 1
+            continue
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            return candidate
+        except FileExistsError:
+            suffix += 1
+    raise OSError(f"exhausted checkpoint filenames for {vec_slug}_{ts} in {checkpoints_dir}")
+
+
+def cmd_reviews_checkpoint(args) -> int:
+    try:
+        project = _validate_lesson_slug(args.project, "project_name")
+        vec_slug = _sanitize_checkpoint_vector(args.vector)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    root = astack_home_dir()
+    project_dir = root / project
+    reviews_dir = project_dir / "reviews"
+    checkpoints_dir = reviews_dir / "checkpoints"
+    if root.exists():
+        resolved_root = root.resolve()
+        for existing in (project_dir, reviews_dir, checkpoints_dir):
+            if existing.exists() and not existing.resolve().is_relative_to(resolved_root):
+                print(f"error: refusing path outside astack home ({resolved_root}): {existing.resolve()}", file=sys.stderr)
+                return 1
+    ts = datetime.now(timezone.utc).strftime("%Y_%m_%d_%H_%M")
+    if args.ensure:
+        try:
+            _ensure_private_dir(root)
+            for directory in (project_dir, reviews_dir, checkpoints_dir):
+                _ensure_private_dir(directory, root=root)
+        except OSError as exc:
+            print(f"error: failed to create review checkpoints directory {checkpoints_dir}: {exc}", file=sys.stderr)
+            return 1
+        writable, write_err = _probe_writable(checkpoints_dir)
+        if not writable:
+            print(f"error: {checkpoints_dir} is not writable ({write_err})", file=sys.stderr)
+            return 1
+        try:
+            target_file = _reserve_checkpoint_path(checkpoints_dir, vec_slug, ts, create=True)
+        except OSError as exc:
+            print(f"error: failed to reserve checkpoint file in {checkpoints_dir}: {exc}", file=sys.stderr)
+            return 1
+    else:
+        target_file = _reserve_checkpoint_path(checkpoints_dir, vec_slug, ts, create=False)
+    print(target_file)
+    return 0
+
+
 def cmd_reviews_list(args) -> int:
     root = astack_home_dir()
     project_filter = None
@@ -563,7 +655,7 @@ def cmd_reviews_list(args) -> int:
                 if not reviews_dir.is_dir() or not reviews_dir.resolve().is_relative_to(resolved_root):
                     continue
                 bundles = sorted(
-                    (d for d in reviews_dir.iterdir() if d.is_dir() and not d.name.startswith(".")),
+                    (d for d in reviews_dir.iterdir() if d.is_dir() and not d.name.startswith(".") and d.name != "checkpoints"),
                     key=lambda p: p.name,
                     reverse=True,
                 )
@@ -1513,6 +1605,13 @@ def _is_file_safe(path: Path) -> bool:
         return False
 
 
+def _is_dir_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _is_executable_file(path: Path) -> bool:
     try:
         if not path.is_file():
@@ -1533,6 +1632,7 @@ def _standard_bin_dirs() -> list[Path]:
         dirs.extend([
             Path.home() / ".local" / "bin",
             Path.home() / ".cargo" / "bin",
+            local_app / "astack" / "bin",
             local_app / "uv",
             local_app / "Microsoft" / "WinGet" / "Links",
             app_data / "npm",
@@ -1569,6 +1669,8 @@ def find_cli(names: tuple[str, ...]) -> str | None:
     for name in names:
         if found := shutil.which(name):
             return found
+    if os.environ.get("ASTACK_TOOLS_STRICT_PATH") == "1":
+        return None
     exts = (".exe", ".cmd", ".bat", "") if os.name == "nt" else ("",)
     for directory in _standard_bin_dirs():
         for name in names:
@@ -1801,7 +1903,1567 @@ def cmd_enable_claude_skills(args) -> int:
     return 0
 
 
-def inspect_venv(venv: Path) -> dict:
+VORPAL_RELEASES_API_URL = "https://api.github.com/repos/hyper-light/vorpal/releases/latest"
+VORPAL_MIN_VERSION = (0, 11, 0)
+VORPAL_ENCODERS = ("semantic-f16", "semantic-f32")
+VORPAL_TIERS = ("learned", "lexical")
+VORPAL_MCP_MODES = ("projects", "per-repo", "cli-only")
+VORPAL_MCP_PROFILES = ("full", "analysis", "scout", "local")
+VORPAL_MCP_HARNESS_ORDER = ("claude", "codex", "cursor", "antigravity", "gemini", "devin", "pi")
+_SEMVER_RE = re.compile(r"\bv?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\b")
+_SEMVER_SHORT_RE = re.compile(r"\bv?(\d+)\.(\d+)(?:\.(\d+))?\b")
+_SHA256_DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
+
+
+def _vorpal_home_dir() -> Path:
+    if env_vh := os.environ.get("VORPAL_HOME"):
+        return Path(env_vh).expanduser()
+    return Path.home() / ".vorpal"
+
+
+def _default_vorpal_dest() -> Path:
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else Path.home() / "AppData" / "Local"
+        return base / "astack" / "bin" / "vorpal.exe"
+    return default_bin_dir() / "vorpal"
+
+
+def _vorpal_api_url(explicit: str | None = None) -> str:
+    return (explicit or os.environ.get("ASTACK_VORPAL_API_URL") or VORPAL_RELEASES_API_URL).strip()
+
+
+def _extract_version_str(text: str) -> str | None:
+    m = _SEMVER_RE.search(text or "")
+    if m:
+        base = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+        return f"{base}-{m.group(4)}" if m.group(4) else base
+    m2 = _SEMVER_SHORT_RE.search(text or "")
+    if m2:
+        return f"{m2.group(1)}.{m2.group(2)}.{m2.group(3) or '0'}"
+    return None
+
+
+def _semver_key(version: str | None) -> tuple[int, int, int, int, str] | None:
+    if not version:
+        return None
+    m = _SEMVER_RE.search(version)
+    if m:
+        pre = m.group(4) or ""
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if pre else 1, pre)
+    m2 = _SEMVER_SHORT_RE.search(version)
+    if m2:
+        return (int(m2.group(1)), int(m2.group(2)), int(m2.group(3) or "0"), 1, "")
+    return None
+
+
+def _meets_vorpal_min_version(version: str | None) -> bool:
+    key = _semver_key(version)
+    return key is not None and key >= (VORPAL_MIN_VERSION[0], VORPAL_MIN_VERSION[1], VORPAL_MIN_VERSION[2], 1, "")
+
+
+def _is_version_up_to_date(installed: str | None, latest: str | None) -> bool:
+    if not installed or not latest:
+        return False
+    ik, lk = _semver_key(installed), _semver_key(latest)
+    if ik is not None and lk is not None:
+        return ik >= lk
+    return installed.lstrip("v") == latest.lstrip("v")
+
+
+def _probe_vorpal_version(binary_path: str) -> tuple[str | None, str]:
+    try:
+        proc = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return None, raw
+    return _extract_version_str(raw), raw
+
+
+def _detect_vorpal_neural_encoder() -> str:
+    enc_file = _vorpal_home_dir() / "encoder.dir"
+    try:
+        if not enc_file.is_file():
+            return "none"
+        raw_lines = [ln.strip() for ln in enc_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return "none"
+    if not raw_lines:
+        return "none"
+    raw = raw_lines[0]
+    low = raw.lower()
+    parts_low = {p.lower() for p in Path(raw).parts}
+    if low in ("semantic-f16", "coderankembed-f16") or bool(parts_low & {"semantic-f16", "coderankembed-f16"}):
+        return "semantic-f16"
+    if low in ("semantic-f32", "coderankembed-f32") or bool(parts_low & {"semantic-f32", "coderankembed-f32"}):
+        return "semantic-f32"
+    return f"custom:{raw}"
+
+
+def _vorpal_mcp_harness_specs() -> dict[str, dict[str, object]]:
+    home = Path.home()
+    codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
+    if os.name == "nt":
+        app_data = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+        devin_cfg = app_data / "devin" / "mcp_config.json"
+    else:
+        devin_cfg = home / ".config" / "devin" / "mcp_config.json"
+    return {
+        "claude": {
+            "path": home / ".claude.json",
+            "format": "json",
+            "binaries": ("claude",),
+            "detect_dirs": (home / ".claude",),
+            "detect_files": (home / ".claude.json",),
+        },
+        "codex": {
+            "path": codex_home / "config.toml",
+            "format": "toml",
+            "binaries": ("codex",),
+            "detect_dirs": (codex_home,),
+            "detect_files": (codex_home / "config.toml",),
+        },
+        "cursor": {
+            "path": home / ".cursor" / "mcp.json",
+            "format": "json",
+            "binaries": ("cursor-agent", "agent", "cursor"),
+            "detect_dirs": (home / ".cursor",),
+            "detect_files": (home / ".cursor" / "mcp.json",),
+        },
+        "antigravity": {
+            "path": home / ".gemini" / "config" / "mcp_config.json",
+            "format": "json",
+            "binaries": ("agy", "antigravity"),
+            "detect_dirs": (home / ".gemini" / "config",),
+            "detect_files": (home / ".gemini" / "config" / "mcp_config.json",),
+        },
+        "gemini": {
+            "path": home / ".gemini" / "settings.json",
+            "format": "json",
+            "binaries": ("gemini",),
+            "detect_dirs": (home / ".gemini",),
+            "detect_files": (home / ".gemini" / "settings.json",),
+        },
+        "devin": {
+            "path": devin_cfg,
+            "format": "json",
+            "binaries": ("devin",),
+            "detect_dirs": (devin_cfg.parent, home / ".devin"),
+            "detect_files": (devin_cfg,),
+        },
+        "pi": {
+            "path": home / ".pi" / "agent" / "mcp.json",
+            "format": "json",
+            "binaries": ("pi",),
+            "detect_dirs": (home / ".pi" / "agent",),
+            "detect_files": (home / ".pi" / "agent" / "mcp.json",),
+        },
+    }
+
+
+def _toml_strip_inline_comment(line: str) -> str:
+    in_quote: str | None = None
+    idx = 0
+    n = len(line)
+    while idx < n:
+        ch = line[idx]
+        if in_quote == '"""':
+            if ch == "\\":
+                idx += 2
+                continue
+            if line.startswith('"""', idx):
+                run = 3
+                while idx + run < n and line[idx + run] == '"':
+                    run += 1
+                in_quote = None
+                idx += run
+                continue
+            idx += 1
+        elif in_quote == "'''":
+            if line.startswith("'''", idx):
+                run = 3
+                while idx + run < n and line[idx + run] == "'":
+                    run += 1
+                in_quote = None
+                idx += run
+                continue
+            idx += 1
+        elif in_quote == '"':
+            if ch == "\\":
+                idx += 2
+                continue
+            if ch == '"':
+                in_quote = None
+            idx += 1
+        elif in_quote == "'":
+            if ch == "'":
+                in_quote = None
+            idx += 1
+        else:
+            if ch == "#":
+                return line[:idx]
+            if line.startswith('"""', idx):
+                in_quote = '"""'
+                idx += 3
+                continue
+            if line.startswith("'''", idx):
+                in_quote = "'''"
+                idx += 3
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+            idx += 1
+    return line
+
+
+def _toml_split_dotted_key(raw: str) -> list[str]:
+    parts: list[str] = []
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        while idx < n and raw[idx] in " \t":
+            idx += 1
+        if idx >= n:
+            raise ValueError(f"trailing dot in TOML key {raw!r}")
+        ch = raw[idx]
+        if ch == '"':
+            end = idx + 1
+            escaped = False
+            while end < n:
+                c = raw[end]
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    break
+                end += 1
+            if end >= n or raw[end] != '"':
+                raise ValueError(f"unterminated quoted TOML key in {raw!r}")
+            parts.append(json.loads(raw[idx : end + 1]))
+            idx = end + 1
+        elif ch == "'":
+            end = raw.find("'", idx + 1)
+            if end == -1:
+                raise ValueError(f"unterminated literal TOML key in {raw!r}")
+            parts.append(raw[idx + 1 : end])
+            idx = end + 1
+        else:
+            start = idx
+            while idx < n and (raw[idx].isalnum() or raw[idx] in "_-"):
+                idx += 1
+            seg = raw[start:idx]
+            if not seg:
+                raise ValueError(f"invalid TOML key character in {raw!r}")
+            parts.append(seg)
+        while idx < n and raw[idx] in " \t":
+            idx += 1
+        if idx < n:
+            if raw[idx] != ".":
+                raise ValueError(f"unexpected character {raw[idx]!r} in TOML key {raw!r}")
+            idx += 1
+            if idx >= n:
+                raise ValueError(f"trailing dot in TOML key {raw!r}")
+    if not parts:
+        raise ValueError("empty TOML key")
+    return parts
+
+
+def _toml_scan_value_state(
+    text: str,
+    ml_quote: str | None,
+    bracket_depth: int,
+    brace_depth: int,
+    lineno: int,
+) -> tuple[str | None, int, int]:
+    idx = 0
+    n = len(text)
+    while idx < n:
+        if ml_quote is not None:
+            if ml_quote == '"""' and text[idx] == "\\":
+                idx += 2
+                continue
+            if text.startswith(ml_quote, idx):
+                qch = ml_quote[0]
+                run = 3
+                while idx + run < n and text[idx + run] == qch:
+                    run += 1
+                if run >= 6:
+                    raise ValueError(f"invalid multiline string closer on TOML line {lineno}")
+                ml_quote = None
+                idx += run
+                continue
+            idx += 1
+            continue
+        ch = text[idx]
+        if ch == "#":
+            break
+        if text.startswith('"""', idx):
+            ml_quote = '"""'
+            idx += 3
+            continue
+        if text.startswith("'''", idx):
+            ml_quote = "'''"
+            idx += 3
+            continue
+        if ch == '"':
+            end = idx + 1
+            escaped = False
+            while end < n:
+                c = text[end]
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    break
+                end += 1
+            if end >= n or text[end] != '"':
+                raise ValueError(f"unterminated basic string on TOML line {lineno}")
+            idx = end + 1
+            continue
+        if ch == "'":
+            end = text.find("'", idx + 1)
+            if end == -1:
+                raise ValueError(f"unterminated literal string on TOML line {lineno}")
+            idx = end + 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                raise ValueError(f"unmatched ']' on TOML line {lineno}")
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                raise ValueError(f"unmatched '}}' on TOML line {lineno}")
+        idx += 1
+    return ml_quote, bracket_depth, brace_depth
+
+
+def _toml_find_assignment_eq(line: str) -> int:
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = None
+        elif in_quote == "'":
+            if ch == "'":
+                in_quote = None
+        else:
+            if ch == "#":
+                return -1
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "=":
+                return idx
+    return -1
+
+
+def _toml_parse_header_line(line: str, lineno: int) -> tuple[bool, list[str]] | None:
+    stripped = line.lstrip()
+    if not stripped.startswith("["):
+        return None
+    code = _toml_strip_inline_comment(stripped).strip()
+    is_array = code.startswith("[[")
+    if is_array:
+        if not code.endswith("]]") or len(code) < 5:
+            raise ValueError(f"malformed TOML array-of-tables header on line {lineno}")
+        inner = code[2:-2].strip()
+    else:
+        if not code.endswith("]") or len(code) < 3:
+            raise ValueError(f"malformed TOML table header on line {lineno}")
+        inner = code[1:-1].strip()
+    return is_array, _toml_split_dotted_key(inner)
+
+
+def _toml_validate_basic(text: str) -> None:
+    ml_quote: str | None = None
+    bracket_depth = 0
+    brace_depth = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if ml_quote is not None or bracket_depth > 0 or brace_depth > 0:
+            ml_quote, bracket_depth, brace_depth = _toml_scan_value_state(
+                line, ml_quote, bracket_depth, brace_depth, lineno
+            )
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            _toml_parse_header_line(line, lineno)
+            continue
+        eq_idx = _toml_find_assignment_eq(line)
+        if eq_idx == -1:
+            raise ValueError(f"expected key = value on TOML line {lineno}")
+        key_part = line[:eq_idx].strip()
+        val_part = line[eq_idx + 1 :]
+        _toml_split_dotted_key(key_part)
+        if not _toml_strip_inline_comment(val_part).strip():
+            raise ValueError(f"missing value for {key_part!r} on TOML line {lineno}")
+        ml_quote, bracket_depth, brace_depth = _toml_scan_value_state(
+            val_part, None, 0, 0, lineno
+        )
+    if ml_quote is not None or bracket_depth != 0 or brace_depth != 0:
+        raise ValueError("unterminated multiline TOML value")
+
+
+def _toml_validate(text: str) -> dict[str, object] | None:
+    if not text.strip():
+        return {}
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(text)
+        except Exception as exc:
+            raise ValueError(f"invalid TOML: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("TOML document must decode to a table")
+        return parsed
+    _toml_validate_basic(text)
+    return None
+
+
+def _toml_find_vorpal_table(lines: list[str]) -> tuple[int, int] | None:
+    ml_quote: str | None = None
+    bracket_depth = 0
+    brace_depth = 0
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        lineno = idx + 1
+        if ml_quote is not None or bracket_depth > 0 or brace_depth > 0:
+            ml_quote, bracket_depth, brace_depth = _toml_scan_value_state(
+                line, ml_quote, bracket_depth, brace_depth, lineno
+            )
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            parsed_hdr = _toml_parse_header_line(line, lineno)
+            if parsed_hdr is not None:
+                is_array, path_parts = parsed_hdr
+                if start_idx is not None:
+                    return start_idx, idx
+                if not is_array and path_parts == ["mcp_servers", "vorpal"]:
+                    start_idx = idx
+            continue
+        eq_idx = _toml_find_assignment_eq(line)
+        if eq_idx != -1:
+            ml_quote, bracket_depth, brace_depth = _toml_scan_value_state(
+                line[eq_idx + 1 :], None, 0, 0, lineno
+            )
+    if start_idx is not None:
+        return start_idx, len(lines)
+    return None
+
+
+def _toml_decode_ml_basic(inner: str) -> str | None:
+    out: list[str] = []
+    idx = 0
+    n = len(inner)
+    while idx < n:
+        ch = inner[idx]
+        if ch == "\\":
+            if idx + 1 >= n:
+                return None
+            out.append(ch)
+            out.append(inner[idx + 1])
+            idx += 2
+            continue
+        if inner.startswith('"""', idx):
+            return None
+        if ch == '"':
+            out.append('\\"')
+        else:
+            out.append(ch)
+        idx += 1
+    try:
+        decoded = json.loads('"' + "".join(out) + '"')
+        return decoded if isinstance(decoded, str) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _toml_parse_string_literal(raw: str) -> str | None:
+    val = _toml_strip_inline_comment(raw).strip()
+    if val.startswith("'''"):
+        if len(val) >= 6 and val.endswith("'''"):
+            inner = val[3:-3]
+            return None if "'''" in inner else inner
+        return None
+    if val.startswith('"""'):
+        if len(val) >= 6 and val.endswith('"""'):
+            return _toml_decode_ml_basic(val[3:-3])
+        return None
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            decoded = json.loads(val)
+            return decoded if isinstance(decoded, str) else None
+        except json.JSONDecodeError:
+            return None
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        inner = val[1:-1]
+        return None if "'" in inner else inner
+    return None
+
+
+def _toml_parse_string_array(raw_lines: list[str]) -> list[str] | None:
+    cleaned = "\n".join(_toml_strip_inline_comment(ln) for ln in raw_lines).strip()
+    if not (cleaned.startswith("[") and cleaned.endswith("]")):
+        return None
+    inner = cleaned[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in inner:
+        if in_quote == '"':
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = None
+        elif in_quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+                buf.append(ch)
+            elif ch == ",":
+                tok = "".join(buf).strip()
+                buf = []
+                if tok:
+                    parsed = _toml_parse_string_literal(tok)
+                    if parsed is None:
+                        return None
+                    items.append(parsed)
+            else:
+                buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parsed = _toml_parse_string_literal(tail)
+        if parsed is None:
+            return None
+        items.append(parsed)
+    return items
+
+
+def _toml_locate_key_spans(body_lines: list[str], start_lineno: int) -> dict[str, tuple[int, int]]:
+    spans: dict[str, tuple[int, int]] = {}
+    idx = 0
+    while idx < len(body_lines):
+        line = body_lines[idx]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        eq_idx = _toml_find_assignment_eq(line)
+        if eq_idx == -1:
+            idx += 1
+            continue
+        key_parts = _toml_split_dotted_key(line[:eq_idx].strip())
+        key_name = ".".join(key_parts)
+        ml_q, b_d, br_d = _toml_scan_value_state(line[eq_idx + 1 :], None, 0, 0, start_lineno + idx)
+        end_idx = idx + 1
+        while (ml_q is not None or b_d > 0 or br_d > 0) and end_idx < len(body_lines):
+            ml_q, b_d, br_d = _toml_scan_value_state(body_lines[end_idx], ml_q, b_d, br_d, start_lineno + end_idx)
+            end_idx += 1
+        spans[key_name] = (idx, end_idx)
+        idx = end_idx
+    return spans
+
+
+def _toml_is_vorpal_configured(text: str) -> bool:
+    try:
+        parsed = _toml_validate(text)
+    except ValueError:
+        return False
+    if parsed is not None:
+        mcp = parsed.get("mcp_servers")
+        return isinstance(mcp, dict) and isinstance(mcp.get("vorpal"), dict)
+    return _toml_find_vorpal_table(text.splitlines()) is not None
+
+
+def _toml_check_vorpal_conflicts(lines: list[str]) -> None:
+    ml_quote: str | None = None
+    bracket_depth = 0
+    brace_depth = 0
+    current_table: list[str] = []
+    vorpal_table_count = 0
+    for idx, line in enumerate(lines):
+        lineno = idx + 1
+        if ml_quote is not None or bracket_depth > 0 or brace_depth > 0:
+            ml_quote, bracket_depth, brace_depth = _toml_scan_value_state(
+                line, ml_quote, bracket_depth, brace_depth, lineno
+            )
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            parsed_hdr = _toml_parse_header_line(line, lineno)
+            if parsed_hdr is not None:
+                is_array, path_parts = parsed_hdr
+                if path_parts == ["mcp_servers", "vorpal"]:
+                    if is_array:
+                        raise ValueError("[[mcp_servers.vorpal]] array-of-tables conflicts with [mcp_servers.vorpal]")
+                    vorpal_table_count += 1
+                    if vorpal_table_count > 1:
+                        raise ValueError("duplicate [mcp_servers.vorpal] tables in TOML")
+                current_table = path_parts
+            continue
+        eq_idx = _toml_find_assignment_eq(line)
+        if eq_idx != -1:
+            key_parts = _toml_split_dotted_key(line[:eq_idx].strip())
+            if current_table == [] and (
+                key_parts == ["mcp_servers"] or key_parts[:2] == ["mcp_servers", "vorpal"]
+            ):
+                raise ValueError(
+                    "existing top-level mcp_servers.vorpal assignment cannot be safely rewritten without clobbering"
+                )
+            if current_table == ["mcp_servers"] and key_parts and key_parts[0] == "vorpal":
+                raise ValueError(
+                    "existing inline mcp_servers.vorpal entry cannot be safely rewritten without clobbering"
+                )
+            ml_quote, bracket_depth, brace_depth = _toml_scan_value_state(
+                line[eq_idx + 1 :], None, 0, 0, lineno
+            )
+
+
+def _update_codex_toml(existing_text: str, vorpal_abs: str, mcp_args: list[str]) -> tuple[str, bool]:
+    parsed = _toml_validate(existing_text)
+    cmd_line = f"command = {json.dumps(vorpal_abs)}"
+    args_line = "args = [" + ", ".join(json.dumps(a) for a in mcp_args) + "]"
+    lines = existing_text.splitlines()
+    if parsed is None:
+        _toml_check_vorpal_conflicts(lines)
+    span = _toml_find_vorpal_table(lines)
+
+    if span is not None:
+        start_idx, end_idx = span
+        body = list(lines[start_idx + 1 : end_idx])
+        key_spans = _toml_locate_key_spans(body, start_idx + 2)
+        cur_cmd: str | None = None
+        cur_args: list[str] | None = None
+        if parsed is not None:
+            mcp_tbl = parsed.get("mcp_servers")
+            v_tbl = mcp_tbl.get("vorpal") if isinstance(mcp_tbl, dict) else None
+            if isinstance(v_tbl, dict):
+                raw_c = v_tbl.get("command")
+                raw_a = v_tbl.get("args")
+                cur_cmd = raw_c if isinstance(raw_c, str) else None
+                cur_args = raw_a if isinstance(raw_a, list) else None
+        else:
+            if "command" in key_spans:
+                cs, ce = key_spans["command"]
+                if ce - cs == 1:
+                    eq = _toml_find_assignment_eq(body[cs])
+                    cur_cmd = _toml_parse_string_literal(body[cs][eq + 1 :])
+            if "args" in key_spans:
+                as_, ae = key_spans["args"]
+                eq = _toml_find_assignment_eq(body[as_])
+                cur_args = _toml_parse_string_array([body[as_][eq + 1 :], *body[as_ + 1 : ae]])
+        if cur_cmd == vorpal_abs and cur_args == mcp_args:
+            return existing_text, False
+
+        replacements: list[tuple[int, int, str]] = []
+        if "command" in key_spans:
+            replacements.append((key_spans["command"][0], key_spans["command"][1], cmd_line))
+        if "args" in key_spans:
+            replacements.append((key_spans["args"][0], key_spans["args"][1], args_line))
+        for s_i, e_i, new_ln in sorted(replacements, key=lambda t: t[0], reverse=True):
+            body[s_i:e_i] = [new_ln]
+        missing: list[str] = []
+        if "command" not in key_spans:
+            missing.append(cmd_line)
+        if "args" not in key_spans:
+            missing.append(args_line)
+        if missing:
+            body = missing + body
+        new_text = "\n".join(lines[: start_idx + 1] + body + lines[end_idx:]) + "\n"
+    else:
+        if parsed is not None:
+            mcp_tbl = parsed.get("mcp_servers")
+            if isinstance(mcp_tbl, dict) and "vorpal" in mcp_tbl:
+                cur = mcp_tbl["vorpal"]
+                if isinstance(cur, dict) and cur.get("command") == vorpal_abs and cur.get("args") == mcp_args:
+                    return existing_text, False
+                raise ValueError("existing inline mcp_servers.vorpal entry cannot be safely rewritten without clobbering")
+        block = f"[mcp_servers.vorpal]\n{cmd_line}\n{args_line}\n"
+        if not existing_text:
+            new_text = block
+        elif existing_text.endswith("\n\n"):
+            new_text = existing_text + block
+        elif existing_text.endswith("\n"):
+            new_text = existing_text + "\n" + block
+        else:
+            new_text = existing_text + "\n\n" + block
+
+    reparsed = _toml_validate(new_text)
+    if reparsed is not None:
+        v_check = (reparsed.get("mcp_servers") or {}).get("vorpal") if isinstance(reparsed.get("mcp_servers"), dict) else None
+        if not isinstance(v_check, dict) or v_check.get("command") != vorpal_abs or v_check.get("args") != mcp_args:
+            raise ValueError("TOML round-trip verification failed for [mcp_servers.vorpal]")
+    return new_text, True
+
+
+def _inspect_vorpal_mcp_configs() -> dict[str, dict[str, object]]:
+    specs = _vorpal_mcp_harness_specs()
+    out: dict[str, dict[str, object]] = {}
+    for name in VORPAL_MCP_HARNESS_ORDER:
+        spec = specs[name]
+        cfg_path = spec["path"]
+        assert isinstance(cfg_path, Path)
+        binaries = spec["binaries"]
+        detect_dirs = spec["detect_dirs"]
+        detect_files = spec["detect_files"]
+        detected = bool(
+            find_cli(binaries)  # type: ignore[arg-type]
+            or any(_is_dir_safe(d) for d in detect_dirs)  # type: ignore[arg-type]
+            or any(_is_file_safe(f) for f in detect_files)  # type: ignore[arg-type]
+        )
+        configured = False
+        if _is_file_safe(cfg_path):
+            try:
+                text = cfg_path.read_text(encoding="utf-8", errors="replace")
+                if spec["format"] == "toml":
+                    configured = _toml_is_vorpal_configured(text)
+                else:
+                    loaded = json.loads(text)
+                    mcp_srv = loaded.get("mcpServers") if isinstance(loaded, dict) else None
+                    configured = isinstance(mcp_srv, dict) and isinstance(mcp_srv.get("vorpal"), dict)
+            except (OSError, ValueError):
+                configured = False
+        out[name] = {
+            "path": str(cfg_path),
+            "detected": detected,
+            "configured": configured,
+        }
+    return out
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        old_parsed = urllib.parse.urlparse(req.full_url)
+        new_parsed = urllib.parse.urlparse(resolved_url)
+        old_scheme = old_parsed.scheme.lower()
+        new_scheme = new_parsed.scheme.lower()
+        old_host = (old_parsed.hostname or "").lower()
+        new_host = (new_parsed.hostname or "").lower()
+        if new_scheme == "https" and new_parsed.netloc:
+            pass
+        elif (
+            new_scheme == "http"
+            and new_parsed.netloc
+            and old_scheme == "http"
+            and old_host in _LOOPBACK_HOSTS
+            and new_host in _LOOPBACK_HOSTS
+        ):
+            pass
+        else:
+            raise urllib.error.URLError(
+                f"unsafe redirect blocked: {old_scheme}://{old_host or '?'} -> {resolved_url}"
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        if new_req is not None and (new_host != old_host or new_scheme != old_scheme):
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in hdr_map if k.lower() == "authorization"]:
+                    del hdr_map[key]
+        return new_req
+
+
+def _http_urlopen(req: urllib.request.Request, *, timeout: int = 30):
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def _build_http_request(url: str, *, accept_json: bool = False) -> urllib.request.Request:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        raise ValueError(f"unsupported URL {url!r}: expected https:// (or loopback http://)")
+    if parsed.scheme == "http" and (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        raise ValueError(f"refusing cleartext non-loopback http:// URL {url!r}: use https://")
+    headers = {"User-Agent": "astack-tools"}
+    if accept_json:
+        headers["Accept"] = "application/vnd.github+json"
+    req = urllib.request.Request(url, headers=headers)
+    if parsed.scheme == "https" and (parsed.hostname or "").lower() == "api.github.com":
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if token:
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
+    return req
+
+
+def _fetch_vorpal_latest_release(api_url: str, *, timeout: int = 30) -> dict[str, object]:
+    req = _build_http_request(api_url, accept_json=True)
+    try:
+        with _http_urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"failed to query Vorpal releases API ({api_url}): {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON from Vorpal releases API ({api_url}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Vorpal releases API ({api_url}) did not return a JSON object")
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag:
+        raise RuntimeError(f"Vorpal releases API ({api_url}) response is missing 'tag_name'")
+    assets = data.get("assets")
+    if not isinstance(assets, list):
+        raise RuntimeError(f"Vorpal releases API ({api_url}) response is missing 'assets' list")
+    return data
+
+
+def inspect_vorpal(*, check_updates: bool = False, api_url: str | None = None) -> dict[str, object]:
+    vorpal_path = find_cli(("vorpal",))
+    found = vorpal_path is not None
+    version: str | None = None
+    if vorpal_path is not None:
+        version, _ = _probe_vorpal_version(vorpal_path)
+    info: dict[str, object] = {
+        "found": found,
+        "path": vorpal_path,
+        "version": version,
+        "meets_min_0_11": _meets_vorpal_min_version(version),
+        "neural_encoder": _detect_vorpal_neural_encoder(),
+        "mcp_configs": _inspect_vorpal_mcp_configs(),
+    }
+    if check_updates:
+        url = _vorpal_api_url(api_url)
+        try:
+            rel = _fetch_vorpal_latest_release(url, timeout=15)
+            latest_tag = str(rel["tag_name"])
+            latest_ver = _extract_version_str(latest_tag) or latest_tag.lstrip("v")
+            info["latest_version"] = latest_ver
+            info["update_available"] = not _is_version_up_to_date(version, latest_ver)
+        except (RuntimeError, ValueError) as exc:
+            info["latest_version"] = None
+            info["update_available"] = None
+            info["update_error"] = str(exc)
+    return info
+
+
+def _is_musl_linux() -> bool:
+    try:
+        libc_name, _ = platform.libc_ver()
+        if libc_name.lower() == "musl":
+            return True
+        if libc_name.lower() == "glibc":
+            return False
+    except OSError:
+        pass
+    if glob.glob("/lib/ld-musl-*.so*") or glob.glob("/usr/lib/ld-musl-*.so*"):
+        return True
+    try:
+        proc = subprocess.run(["ldd", "--version"], capture_output=True, text=True, timeout=5)
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+        return "musl" in combined
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _vorpal_platform_asset_candidates(
+    *,
+    plat: str | None = None,
+    machine: str | None = None,
+    musl: bool | None = None,
+) -> list[str]:
+    p = (plat or sys.platform).lower()
+    m = (machine or platform.machine()).lower()
+    if m in ("aarch64", "arm64"):
+        arch = "arm64"
+    elif m in ("x86_64", "amd64", "x64"):
+        arch = "x64"
+    else:
+        raise ValueError(f"unsupported architecture for Vorpal release binary: {m!r}")
+    if p == "darwin":
+        return [f"vorpal-macos-{arch}"]
+    if p.startswith("win") or p == "cygwin":
+        return [f"vorpal-windows-{arch}.exe"]
+    if p.startswith("linux"):
+        is_musl = _is_musl_linux() if musl is None else musl
+        if is_musl:
+            return [f"vorpal-linux-{arch}-musl"]
+        return [f"vorpal-linux-{arch}", f"vorpal-linux-{arch}-musl"]
+    raise ValueError(f"unsupported platform for Vorpal release binary: {p!r}")
+
+
+def _select_vorpal_asset(assets: list[object], candidates: list[str]) -> dict[str, object]:
+    by_name = {
+        str(a.get("name")): a
+        for a in assets
+        if isinstance(a, dict) and isinstance(a.get("name"), str)
+    }
+    for cand in candidates:
+        if cand in by_name:
+            return by_name[cand]
+    avail = ", ".join(sorted(by_name)) or "(none)"
+    raise RuntimeError(
+        f"no matching Vorpal release asset for {', '.join(candidates)}; available assets: {avail}"
+    )
+
+
+def _extract_asset_sha256(asset: dict[str, object]) -> str:
+    raw = asset.get("digest")
+    if not isinstance(raw, str) or not raw.strip():
+        raise RuntimeError(
+            f"release asset {asset.get('name')!r} is missing required SHA-256 digest (refusing unverified download)"
+        )
+    m = _SHA256_DIGEST_RE.fullmatch(raw.strip())
+    if not m:
+        raise RuntimeError(
+            f"release asset {asset.get('name')!r} has invalid SHA-256 digest {raw!r} (expected 'sha256:<64-hex>')"
+        )
+    return m.group(1).lower()
+
+
+def _download_verified_binary(download_url: str, expected_sha256: str, dest: Path, asset_name: str) -> tuple[str, str]:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    tmp_suffix = ".astack-tmp.exe" if os.name == "nt" else ".astack-tmp"
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=tmp_suffix,
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            hasher = hashlib.sha256()
+            req = _build_http_request(download_url)
+            with _http_urlopen(req, timeout=120) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    tf.write(chunk)
+            tf.flush()
+            os.fsync(tf.fileno())
+        actual_sha = hasher.hexdigest().lower()
+        if not hmac.compare_digest(actual_sha, expected_sha256):
+            raise RuntimeError(
+                f"SHA-256 verification failed for {asset_name}: expected {expected_sha256}, got {actual_sha}"
+            )
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o755)
+        try:
+            smoke_proc = subprocess.run([str(tmp_path), "--version"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"downloaded binary smoke test failed (`{asset_name} --version`): {exc}"
+            ) from exc
+        smoke_raw = (smoke_proc.stdout or "").strip() or (smoke_proc.stderr or "").strip()
+        if smoke_proc.returncode != 0 or not smoke_raw:
+            err_msg = (smoke_proc.stderr or "").strip() or smoke_raw or "no output"
+            raise RuntimeError(
+                f"downloaded binary smoke test failed (`{asset_name} --version` exited {smoke_proc.returncode}): {err_msg}"
+            )
+        os.replace(tmp_path, dest)
+        tmp_path = None
+        return actual_sha, smoke_raw
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def cmd_install_vorpal(args) -> int:
+    api_url = _vorpal_api_url(args.api_url)
+    explicit_dest = args.dest is not None
+    dest = Path(args.dest).expanduser() if explicit_dest else _default_vorpal_dest()
+    if dest.exists() and dest.is_dir():
+        dest = dest / ("vorpal.exe" if os.name == "nt" else "vorpal")
+
+    existing_bin: str | None = None
+    if _is_executable_file(dest):
+        existing_bin = str(dest)
+    elif not explicit_dest:
+        existing_bin = find_cli(("vorpal",))
+    installed_ver = _probe_vorpal_version(existing_bin)[0] if existing_bin else None
+
+    try:
+        release = _fetch_vorpal_latest_release(api_url)
+        latest_tag = str(release["tag_name"]).strip()
+        latest_ver = _extract_version_str(latest_tag) or latest_tag.lstrip("v")
+        candidates = _vorpal_platform_asset_candidates()
+        asset = _select_vorpal_asset(release["assets"], candidates)  # type: ignore[arg-type]
+        asset_name = str(asset["name"])
+        expected_sha = _extract_asset_sha256(asset)
+        download_url = str(asset.get("browser_download_url") or "").strip()
+        if not download_url:
+            raise RuntimeError(f"release asset {asset_name!r} is missing 'browser_download_url'")
+        _build_http_request(download_url)
+    except (RuntimeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    up_to_date = _is_version_up_to_date(installed_ver, latest_ver)
+    result: dict[str, object] = {
+        "action": "check",
+        "dest": str(dest),
+        "tag": latest_tag,
+        "latest_version": latest_ver,
+        "installed_version": installed_ver,
+        "installed_path": existing_bin,
+        "up_to_date": up_to_date,
+        "update_available": not up_to_date,
+        "asset": asset_name,
+        "download_url": download_url,
+        "sha256": expected_sha,
+        "verified": False,
+        "skipped": False,
+        "dry_run": bool(args.dry_run),
+        "encoder_enabled": None,
+    }
+
+    if args.check:
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            inst_label = f"v{installed_ver} ({existing_bin})" if installed_ver else "not installed"
+            state_label = "up to date" if up_to_date else f"update available -> v{latest_ver}"
+            print(f"vorpal: {inst_label}; latest: v{latest_ver} ({state_label}); asset: {asset_name}")
+        return 0
+
+    skip_download = bool(args.upgrade and _is_executable_file(dest) and up_to_date)
+    if args.dry_run:
+        result["action"] = "up_to_date" if skip_download else ("would_upgrade" if installed_ver else "would_install")
+        result["skipped"] = skip_download
+        if args.enable_encoder:
+            result["encoder_command"] = [str(dest), "enable", args.enable_encoder]
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            if skip_download:
+                print(f"dry-run: vorpal at {dest} is already up to date (v{installed_ver})")
+            else:
+                print(f"dry-run: would download {asset_name} (sha256:{expected_sha[:12]}...) -> {dest}")
+            if args.enable_encoder:
+                print(f"dry-run: would run `{dest} enable {args.enable_encoder}`")
+        return 0
+
+    if skip_download:
+        result["action"] = "up_to_date"
+        result["skipped"] = True
+        result["verified"] = True
+    else:
+        try:
+            _, smoke_raw = _download_verified_binary(download_url, expected_sha, dest, asset_name)
+        except (RuntimeError, ValueError, urllib.error.URLError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        smoke_ver = _extract_version_str(smoke_raw)
+        result["action"] = "upgraded" if installed_ver else "installed"
+        result["installed_version"] = smoke_ver or latest_ver
+        result["installed_path"] = str(dest)
+        result["up_to_date"] = _is_version_up_to_date(str(result["installed_version"]), latest_ver)
+        result["update_available"] = not bool(result["up_to_date"])
+        result["verified"] = True
+        result["smoke_test_output"] = smoke_raw
+
+    if args.enable_encoder:
+        try:
+            enc_proc = subprocess.run([str(dest), "enable", args.enable_encoder], capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"error: failed to run `{dest} enable {args.enable_encoder}`: {exc}", file=sys.stderr)
+            return 1
+        if enc_proc.returncode != 0:
+            err_detail = (enc_proc.stderr or enc_proc.stdout or "").strip()
+            print(f"error: `{dest} enable {args.enable_encoder}` failed (exit {enc_proc.returncode}): {err_detail}", file=sys.stderr)
+            return 1
+        result["encoder_enabled"] = args.enable_encoder
+
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        if skip_download:
+            print(f"vorpal is already up to date at {dest} (v{installed_ver})")
+        else:
+            print(f"vorpal {result['action']}: {dest} (v{result['installed_version']}, sha256 verified)")
+        if result["encoder_enabled"]:
+            print(f"enabled neural encoder: {result['encoder_enabled']}")
+    return 0
+
+
+def _resolve_vorpal_tier(explicit_tier: str | None, settings_raw: str | None) -> str:
+    if explicit_tier:
+        return explicit_tier
+    settings_path = Path(settings_raw).expanduser() if settings_raw else _default_settings_path()
+    if settings_raw and not _is_file_safe(settings_path):
+        raise ValueError(f"settings file not found: {settings_path}")
+    if _is_file_safe(settings_path):
+        try:
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if settings_raw:
+                raise ValueError(f"failed to read settings {settings_path}: {exc}") from exc
+            return "learned"
+        if isinstance(data, dict):
+            v_cfg = data.get("vorpal")
+            if isinstance(v_cfg, dict) and v_cfg.get("semantic_tier") is not None:
+                tier = str(v_cfg["semantic_tier"]).strip().lower()
+                if tier in VORPAL_TIERS:
+                    return tier
+                if settings_raw:
+                    raise ValueError(
+                        f"invalid vorpal.semantic_tier {tier!r} in {settings_path}; expected one of {', '.join(VORPAL_TIERS)}"
+                    )
+    return "learned"
+
+
+def _ensure_git_info_exclude_vorpal(repo_path: Path, *, dry_run: bool) -> tuple[Path | None, bool]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None, False
+    common_dir = Path(proc.stdout.strip())
+    if not common_dir.is_absolute():
+        common_dir = (repo_path / common_dir).resolve()
+    else:
+        common_dir = common_dir.resolve()
+    exclude_path = common_dir / "info" / "exclude"
+    existing = ""
+    if exclude_path.is_file():
+        existing = exclude_path.read_text(encoding="utf-8", errors="replace")
+    lines = [ln.strip() for ln in existing.splitlines()]
+    if ".vorpal/" in lines or ".vorpal" in lines:
+        return exclude_path, False
+    if not dry_run:
+        sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        _write_atomic(exclude_path, existing + sep + ".vorpal/\n")
+    return exclude_path, True
+
+
+def cmd_vorpal_index(args) -> int:
+    if args.out and args.external:
+        print("error: pass either --out or --external, not both", file=sys.stderr)
+        return 2
+    repo_path = Path(args.repo or ".").expanduser().resolve()
+    if not repo_path.is_dir():
+        print(f"error: repository path is not a directory: {repo_path}", file=sys.stderr)
+        return 2
+    try:
+        tier = _resolve_vorpal_tier(args.tier, args.settings)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    git_exclude_path: Path | None = None
+    git_exclude_updated = False
+    external_chain: tuple[Path, list[Path]] | None = None
+    if args.out:
+        out_dir = Path(args.out).expanduser().resolve()
+        layout = "custom"
+    elif args.external:
+        try:
+            if args.project:
+                project_slug = _validate_lesson_slug(args.project, "project_name")
+            else:
+                inferred = _resolve_project_slug(repo_path) or re.sub(r"[^a-z0-9._-]+", "-", repo_path.name.lower()).strip("-._") or "repo"
+                project_slug = _validate_lesson_slug(inferred, "project_name")
+            raw_repo_slug = re.sub(r"[^a-z0-9._-]+", "-", repo_path.name.lower()).strip("-._") or project_slug
+            repo_slug = _validate_lesson_slug(raw_repo_slug, "repo_slug")
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        root = astack_home_dir()
+        project_dir = root / project_slug
+        vorpal_dir = project_dir / "vorpal"
+        out_dir = vorpal_dir / repo_slug
+        if _check_chain_within_root(root, [project_dir, vorpal_dir, out_dir]) != 0:
+            return 1
+        external_chain = (root, [project_dir, vorpal_dir, out_dir])
+        layout = "external"
+    else:
+        out_dir = repo_path / ".vorpal" / "index"
+        layout = "in-repo"
+
+    vorpal_bin = find_cli(("vorpal",))
+    if not vorpal_bin and not args.dry_run:
+        print("error: vorpal binary not found; install with `astack-tools install-vorpal`", file=sys.stderr)
+        return 1
+
+    if external_chain is not None and not args.dry_run:
+        if _ensure_chain_under_root(external_chain[0], external_chain[1], "vorpal") != 0:
+            return 1
+    if layout == "in-repo":
+        try:
+            git_exclude_path, git_exclude_updated = _ensure_git_info_exclude_vorpal(repo_path, dry_run=bool(args.dry_run))
+        except OSError as exc:
+            print(f"error: failed to update git exclude for {repo_path}: {exc}", file=sys.stderr)
+            return 1
+
+    tier_file = out_dir / "semantic.tier"
+    tier_payload = f'{{"tier":"{tier}"}}\n'
+    cmd = [vorpal_bin or "vorpal", "index", str(repo_path), "--out", str(out_dir)]
+    if args.verify:
+        cmd.append("--verify")
+
+    if args.dry_run:
+        result = {
+            "repo": str(repo_path),
+            "out": str(out_dir),
+            "layout": layout,
+            "tier": tier,
+            "semantic_tier_file": str(tier_file),
+            "git_exclude_path": str(git_exclude_path) if git_exclude_path else None,
+            "git_exclude_updated": git_exclude_updated,
+            "command": cmd,
+            "dry_run": True,
+        }
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"dry-run: write {tier_file} -> {tier_payload.strip()}")
+            if git_exclude_path and git_exclude_updated:
+                print(f"dry-run: append '.vorpal/' to {git_exclude_path}")
+            print(f"dry-run: {' '.join(cmd)}")
+        return 0
+
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _write_atomic(tier_file, tier_payload)
+    except OSError as exc:
+        print(f"error: failed to write {tier_file}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        print(f"error: failed to execute vorpal index: {exc}", file=sys.stderr)
+        return 1
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        print(f"error: `vorpal index` failed (exit {proc.returncode}): {detail}", file=sys.stderr)
+        return proc.returncode
+
+    result = {
+        "repo": str(repo_path),
+        "out": str(out_dir),
+        "layout": layout,
+        "tier": tier,
+        "semantic_tier_file": str(tier_file),
+        "git_exclude_path": str(git_exclude_path) if git_exclude_path else None,
+        "git_exclude_updated": git_exclude_updated,
+        "command": cmd,
+        "dry_run": False,
+        "returncode": proc.returncode,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+    }
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"indexed {repo_path} -> {out_dir} (tier={tier}, layout={layout})")
+    return 0
+
+
+def _backup_file(path: Path) -> Path:
+    epoch = int(time.time())
+    candidate = path.with_name(f"{path.name}.bak-vorpal-{epoch}")
+    suffix = 2
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.bak-vorpal-{epoch}-{suffix}")
+        suffix += 1
+    shutil.copy2(path, candidate)
+    return candidate
+
+
+def _update_json_mcp_config(
+    cfg_path: Path,
+    vorpal_abs: str,
+    mcp_args: list[str],
+    *,
+    dry_run: bool,
+) -> dict[str, object]:
+    desired = {"command": vorpal_abs, "args": mcp_args}
+    existed = cfg_path.exists()
+    data: dict[str, object] = {}
+    if existed:
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid JSON in {cfg_path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{cfg_path} must contain a JSON object")
+        data = loaded
+        existing_mcp = data.get("mcpServers")
+        if existing_mcp is not None and not isinstance(existing_mcp, dict):
+            raise ValueError(f"{cfg_path} 'mcpServers' field must be a JSON object")
+        if isinstance(existing_mcp, dict) and existing_mcp.get("vorpal") == desired:
+            return {"status": "unchanged", "backup": None}
+
+    mcp_servers = data.get("mcpServers")
+    if not isinstance(mcp_servers, dict):
+        mcp_servers = {}
+        data["mcpServers"] = mcp_servers
+    mcp_servers["vorpal"] = desired
+
+    if dry_run:
+        return {"status": "would_update" if existed else "would_create", "backup": None}
+    backup = _backup_file(cfg_path) if existed else None
+    _write_atomic(cfg_path, json.dumps(data, indent=2) + "\n", default_mode=0o600)
+    return {"status": "updated" if existed else "created", "backup": str(backup) if backup else None}
+
+
+def _update_toml_mcp_config(
+    cfg_path: Path,
+    vorpal_abs: str,
+    mcp_args: list[str],
+    *,
+    dry_run: bool,
+) -> dict[str, object]:
+    existed = cfg_path.exists()
+    existing_text = ""
+    if existed:
+        try:
+            existing_text = cfg_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"failed to read {cfg_path}: {exc}") from exc
+    new_text, changed = _update_codex_toml(existing_text, vorpal_abs, mcp_args)
+    if not changed:
+        return {"status": "unchanged", "backup": None}
+    if dry_run:
+        return {"status": "would_update" if existed else "would_create", "backup": None}
+    backup = _backup_file(cfg_path) if existed else None
+    _write_atomic(cfg_path, new_text, default_mode=0o600)
+    return {"status": "updated" if existed else "created", "backup": str(backup) if backup else None}
+
+
+def _parse_mcp_harness_selection(raw_groups: list[list[str]] | None) -> tuple[bool, list[str]]:
+    if not raw_groups:
+        return True, list(VORPAL_MCP_HARNESS_ORDER)
+    tokens: list[str] = []
+    for group in raw_groups:
+        for item in group:
+            for part in item.split(","):
+                tok = part.strip().lower()
+                if tok:
+                    tokens.append(tok)
+    if not tokens or "all" in tokens:
+        return True, list(VORPAL_MCP_HARNESS_ORDER)
+    selected: list[str] = []
+    valid = set(VORPAL_MCP_HARNESS_ORDER)
+    for tok in tokens:
+        norm = "antigravity" if tok == "agy" else ("cursor" if tok == "cursor-agent" else tok)
+        if norm not in valid:
+            raise ValueError(f"unknown harness {tok!r}; valid: all, {', '.join(VORPAL_MCP_HARNESS_ORDER)}")
+        if norm not in selected:
+            selected.append(norm)
+    return False, selected
+
+
+def _resolve_vorpal_mcp_settings(
+    explicit_mode: str | None,
+    explicit_profile: str | None,
+    settings_raw: str | None = None,
+) -> tuple[str, str]:
+    mode = explicit_mode
+    profile = explicit_profile
+    if mode is None or profile is None:
+        settings_path = Path(settings_raw).expanduser() if settings_raw else _default_settings_path()
+        if settings_raw and not _is_file_safe(settings_path):
+            raise ValueError(f"settings file not found: {settings_path}")
+        if _is_file_safe(settings_path):
+            try:
+                data = json.loads(settings_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                if settings_raw:
+                    raise ValueError(f"failed to read settings {settings_path}: {exc}") from exc
+                data = None
+            if isinstance(data, dict):
+                v_cfg = data.get("vorpal")
+                if isinstance(v_cfg, dict):
+                    if mode is None and v_cfg.get("mcp_mode") is not None:
+                        cand_m = str(v_cfg["mcp_mode"]).strip().lower()
+                        if cand_m in VORPAL_MCP_MODES:
+                            mode = cand_m
+                        elif settings_raw:
+                            raise ValueError(
+                                f"invalid vorpal.mcp_mode {cand_m!r} in {settings_path}; expected one of {', '.join(VORPAL_MCP_MODES)}"
+                            )
+                    if profile is None and v_cfg.get("mcp_profile") is not None:
+                        cand_p = str(v_cfg["mcp_profile"]).strip().lower()
+                        if cand_p in VORPAL_MCP_PROFILES:
+                            profile = cand_p
+                        elif settings_raw:
+                            raise ValueError(
+                                f"invalid vorpal.mcp_profile {cand_p!r} in {settings_path}; expected one of {', '.join(VORPAL_MCP_PROFILES)}"
+                            )
+    return mode or "projects", profile or "full"
+
+
+def cmd_vorpal_configure_mcp(args) -> int:
+    try:
+        is_all, requested = _parse_mcp_harness_selection(args.harness)
+        mode, profile = _resolve_vorpal_mcp_settings(args.mode, args.profile, getattr(args, "settings", None))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    enroll_paths = [
+        str(Path(p).expanduser().resolve())
+        for group in (args.enroll or [])
+        for p in group
+        if p and p.strip()
+    ]
+
+    if args.vorpal_bin:
+        vorpal_abs = str(Path(args.vorpal_bin).expanduser().resolve())
+    else:
+        found = find_cli(("vorpal",))
+        vorpal_abs = str(Path(found).expanduser().resolve()) if found else ""
+
+    if not vorpal_abs and (mode != "cli-only" or enroll_paths):
+        print("error: vorpal binary not found; install with `astack-tools install-vorpal` or pass --vorpal-bin PATH", file=sys.stderr)
+        return 1
+
+    mcp_args: list[str] = []
+    if mode == "projects":
+        mcp_args = ["mcp", "--projects"] if profile == "full" else ["mcp", "--projects", "--profile", profile]
+    elif mode == "per-repo":
+        repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+        idx_path = str(repo_dir / ".vorpal" / "index")
+        mcp_args = ["mcp", "--index", idx_path] if profile == "full" else ["mcp", "--index", idx_path, "--profile", profile]
+
+    specs = _vorpal_mcp_harness_specs()
+    harness_results: dict[str, dict[str, object]] = {}
+    parse_error = False
+
+    if mode != "cli-only":
+        for name in requested:
+            spec = specs[name]
+            cfg_path = spec["path"]
+            assert isinstance(cfg_path, Path)
+            detected = bool(
+                find_cli(spec["binaries"])  # type: ignore[arg-type]
+                or any(_is_dir_safe(d) for d in spec["detect_dirs"])  # type: ignore[arg-type]
+                or any(_is_file_safe(f) for f in spec["detect_files"])  # type: ignore[arg-type]
+            )
+            if is_all and not detected:
+                harness_results[name] = {
+                    "path": str(cfg_path),
+                    "detected": False,
+                    "status": "skipped_not_detected",
+                    "backup": None,
+                }
+                continue
+            try:
+                if spec["format"] == "toml":
+                    outcome = _update_toml_mcp_config(cfg_path, vorpal_abs, mcp_args, dry_run=bool(args.dry_run))
+                else:
+                    outcome = _update_json_mcp_config(cfg_path, vorpal_abs, mcp_args, dry_run=bool(args.dry_run))
+                harness_results[name] = {
+                    "path": str(cfg_path),
+                    "detected": detected,
+                    "status": outcome["status"],
+                    "backup": outcome["backup"],
+                }
+            except (ValueError, OSError) as exc:
+                parse_error = True
+                harness_results[name] = {
+                    "path": str(cfg_path),
+                    "detected": detected,
+                    "status": "error",
+                    "backup": None,
+                    "error": str(exc),
+                }
+                print(f"error: [{name}] {exc}", file=sys.stderr)
+
+    enrolled_results: list[dict[str, object]] = []
+    enroll_error = False
+    for ep in enroll_paths:
+        cmd = [vorpal_abs, "mcp", "allow", ep]
+        if args.dry_run:
+            enrolled_results.append({"path": ep, "command": cmd, "status": "would_enroll"})
+            continue
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            enroll_error = True
+            enrolled_results.append({"path": ep, "command": cmd, "status": "error", "error": str(exc)})
+            print(f"error: failed to enroll {ep}: {exc}", file=sys.stderr)
+            continue
+        if proc.returncode != 0:
+            enroll_error = True
+            detail = (proc.stderr or proc.stdout or "").strip()
+            enrolled_results.append({"path": ep, "command": cmd, "status": "error", "returncode": proc.returncode, "error": detail})
+            print(f"error: `vorpal mcp allow {ep}` failed (exit {proc.returncode}): {detail}", file=sys.stderr)
+        else:
+            enrolled_results.append({"path": ep, "command": cmd, "status": "enrolled", "stdout": proc.stdout.strip()})
+
+    next_step: str | None = None
+    if mode == "projects" and not enroll_paths:
+        next_step = (
+            "Run 'vorpal mcp allow <repo>' (or pass --enroll <repo>) so 'vorpal mcp --projects' "
+            "has at least one enrolled repository."
+        )
+
+    payload: dict[str, object] = {
+        "mode": mode,
+        "profile": profile,
+        "vorpal_bin": vorpal_abs or None,
+        "args": mcp_args,
+        "dry_run": bool(args.dry_run),
+        "harnesses": harness_results,
+        "enrolled": enrolled_results,
+    }
+    if next_step is not None:
+        payload["next_step"] = next_step
+    if args.as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        if mode == "cli-only":
+            print("vorpal configure-mcp: mode=cli-only (no MCP config files modified)")
+        else:
+            for name, res in harness_results.items():
+                bk = f" (backup: {res['backup']})" if res.get("backup") else ""
+                print(f"  {name:11s}  {res['status']:20s}  {res['path']}{bk}")
+        for en in enrolled_results:
+            print(f"  enroll       {en['status']:20s}  {en['path']}")
+        if next_step is not None:
+            print(f"next step: {next_step}")
+
+    if parse_error:
+        return 2
+    if enroll_error:
+        return 1
+    return 0
+
+
+def inspect_venv(venv: Path, *, check_updates: bool = False) -> dict:
     py = venv_bin(venv, "python")
     wf_cli = venv_bin(venv, "werkflow")
     uv = find_uv()
@@ -1812,6 +3474,7 @@ def inspect_venv(venv: Path) -> dict:
     harnesses = detect_harnesses()
     claude_settings = inspect_claude_settings()
     home_info = inspect_astack_home()
+    vorpal_info = inspect_vorpal(check_updates=check_updates)
     py_exists = _is_file_safe(py)
     wf_exists = _is_file_safe(wf_cli)
     info = {
@@ -1821,6 +3484,7 @@ def inspect_venv(venv: Path) -> dict:
         "astack_tools_on_path": on_path,
         "harnesses": harnesses,
         "claude_settings": claude_settings,
+        "vorpal": vorpal_info,
         "venv": str(venv),
         "venv_exists": py_exists,
         "python": str(py) if py_exists else None,
@@ -1878,7 +3542,7 @@ def uv_install_hint() -> str:
 
 
 def cmd_doctor(args) -> int:
-    info = inspect_venv(args.venv)
+    info = inspect_venv(args.venv, check_updates=bool(getattr(args, "check_updates", False)))
     core_ok = all(info["packages"].get(p) for p in CORE_PACKAGES)
     if args.as_json:
         print(json.dumps({**info, "core_ready": core_ok}, indent=2))
@@ -1912,6 +3576,28 @@ def cmd_doctor(args) -> int:
             print(f"  claude Skill permission: enabled ({cs['settings_path']})")
         else:
             print(f"  claude Skill permission: default (run `astack-tools enable-claude-skills` to allow `Skill` explicitly in {cs['settings_path']})")
+    vp = info.get("vorpal") or {}
+    print("\nVorpal")
+    if vp.get("found"):
+        ver_str = vp.get("version") or "unknown"
+        min_note = ">=0.11 ok" if vp.get("meets_min_0_11") else "below 0.11.0; run `astack-tools install-vorpal --upgrade`"
+        print(f"  vorpal: {vp['path']} (v{ver_str}, {min_note})")
+    else:
+        print("  vorpal: not found (run `astack-tools install-vorpal`)")
+    print(f"  neural encoder: {vp.get('neural_encoder', 'none')}")
+    if "latest_version" in vp or "update_error" in vp:
+        if vp.get("update_error"):
+            print(f"  updates: check failed ({vp['update_error']})")
+        elif vp.get("update_available"):
+            print(f"  updates: v{vp['latest_version']} available (run `astack-tools install-vorpal --upgrade`)")
+        elif vp.get("latest_version"):
+            print(f"  updates: up to date (latest v{vp['latest_version']})")
+    mcp_cfgs = vp.get("mcp_configs") or {}
+    configured_h = [h for h in VORPAL_MCP_HARNESS_ORDER if mcp_cfgs.get(h, {}).get("configured")]
+    detected_unconf = [h for h in VORPAL_MCP_HARNESS_ORDER if mcp_cfgs.get(h, {}).get("detected") and not mcp_cfgs.get(h, {}).get("configured")]
+    print(f"  mcp configured: {', '.join(configured_h) if configured_h else 'none'}")
+    if detected_unconf:
+        print(f"  mcp detected (not configured): {', '.join(detected_unconf)} (run `astack-tools vorpal configure-mcp`)")
     print("\nCore packages")
     caps = info["capabilities"]
     orch_feats = []
@@ -2230,11 +3916,41 @@ def _load_bundled_agents(source_root: Path) -> dict[str, tuple[str, str, str]]:
     return loaded
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.astack-tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+def _write_atomic(path: Path, text: str, *, default_mode: int | None = None) -> None:
+    target = path.resolve() if (path.is_symlink() and path.exists()) else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".astack-tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            if existing_mode is not None:
+                os.chmod(tmp_name, existing_mode)
+            elif default_mode is not None:
+                os.chmod(tmp_name, default_mode)
+            else:
+                cur_umask = os.umask(0o022)
+                os.umask(cur_umask)
+                os.chmod(tmp_name, 0o644 & ~cur_umask)
+        os.replace(tmp_name, target)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def _format_toml_agent(name: str, description: str, body: str, role_cfg: dict | None = None) -> str:
@@ -2502,6 +4218,8 @@ def cmd_install_agents(args) -> int:
 
     roles_cfg = settings.get("roles") if isinstance(settings.get("roles"), dict) else {}
     reviewer_pool = settings.get("reviewer_pool") if isinstance(settings.get("reviewer_pool"), list) else []
+    worker_pool = settings.get("worker_pool") if isinstance(settings.get("worker_pool"), list) else []
+    researcher_pool = settings.get("researcher_pool") if isinstance(settings.get("researcher_pool"), list) else []
 
     raw_harness = args.harness.lower()
     if raw_harness == "agy":
@@ -2531,14 +4249,21 @@ def cmd_install_agents(args) -> int:
                 actions.append(f"write {dst}")
                 if not args.dry_run:
                     _write_atomic(dst, _format_toml_agent(f"astack-{role}", desc, body, roles_cfg.get(role)))
-            if "reviewer" in agents:
-                desc, body, _ = agents["reviewer"]
+            for pool_role, pool_entries, keep_base in (
+                ("reviewer", reviewer_pool, False),
+                ("worker", worker_pool, True),
+                ("researcher", researcher_pool, True),
+            ):
+                if pool_role not in agents:
+                    continue
+                desc, body, _ = agents[pool_role]
                 body = _stamp_skills_dir(body, skills_dir)
                 if not args.dry_run and target_dir.is_dir():
-                    for stale in target_dir.glob("astack-reviewer*.toml"):
+                    stale_glob = f"astack-{pool_role}-*.toml" if keep_base else f"astack-{pool_role}*.toml"
+                    for stale in target_dir.glob(stale_glob):
                         stale.unlink(missing_ok=True)
                 codex_entries = [
-                    e for e in reviewer_pool
+                    e for e in pool_entries
                     if isinstance(e, dict)
                     and ((str(e.get("harness", "")).lower() == "codex") or (not e.get("harness") and str(e.get("provider", "")).lower() == "openai"))
                 ]
@@ -2552,15 +4277,15 @@ def cmd_install_agents(args) -> int:
                             slug = f"{base}-{idx}"
                             idx += 1
                         seen.add(slug)
-                        dst = target_dir / f"astack-reviewer-{slug}.toml"
+                        dst = target_dir / f"astack-{pool_role}-{slug}.toml"
                         actions.append(f"write {dst} (model={entry.get('model')})")
                         if not args.dry_run:
-                            _write_atomic(dst, _format_toml_agent(f"astack-reviewer-{slug}", desc, body, entry))
-                else:
-                    dst = target_dir / "astack-reviewer.toml"
+                            _write_atomic(dst, _format_toml_agent(f"astack-{pool_role}-{slug}", desc, body, entry))
+                elif not keep_base:
+                    dst = target_dir / f"astack-{pool_role}.toml"
                     actions.append(f"write {dst}")
                     if not args.dry_run:
-                        _write_atomic(dst, _format_toml_agent("astack-reviewer", desc, body, None))
+                        _write_atomic(dst, _format_toml_agent(f"astack-{pool_role}", desc, body, None))
         else:
             for role in ("lead", "worker", "reviewer", "researcher"):
                 if role not in agents:
@@ -2624,13 +4349,50 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Manage and run astack's Python automation stack.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", aliases=["status"], help="check uv, Python >=3.11, PATH, ~/.astack, and installed automation tools")
+    p_doc = sub.add_parser("doctor", aliases=["status"], help="check uv, Python >=3.11, PATH, ~/.astack, vorpal, and installed automation tools")
     p_doc.add_argument("--venv", type=Path, default=default_venv())
+    p_doc.add_argument("--check-updates", action="store_true", help="query GitHub latest release to check for Vorpal updates (offline by default)")
     p_doc.add_argument("--json", action="store_true", dest="as_json")
 
     p_home = sub.add_parser("init-home", help="create and verify ~/.astack ($HOME/.astack or %%USERPROFILE%%\\.astack) with user-private permissions")
     p_home.add_argument("--dry-run", action="store_true", help="print status without modifying files")
     p_home.add_argument("--json", action="store_true", dest="as_json")
+
+    p_inst_vorpal = sub.add_parser(
+        "install-vorpal",
+        help="install or upgrade Vorpal from GitHub latest release with mandatory SHA-256 verification",
+    )
+    p_inst_vorpal.add_argument("--dest", help="destination binary path (default: ~/.local/bin/vorpal or %%LOCALAPPDATA%%\\astack\\bin\\vorpal.exe)")
+    p_inst_vorpal.add_argument("--upgrade", action="store_true", help="skip download if already installed at latest release")
+    p_inst_vorpal.add_argument("--check", action="store_true", help="compare installed Vorpal version against latest release without installing")
+    p_inst_vorpal.add_argument("--enable-encoder", choices=VORPAL_ENCODERS, help="enable neural semantic encoder after install (semantic-f16 or semantic-f32)")
+    p_inst_vorpal.add_argument("--api-url", help="override GitHub releases/latest API URL (or set ASTACK_VORPAL_API_URL)")
+    p_inst_vorpal.add_argument("--dry-run", action="store_true", help="resolve release and verify digest presence without downloading or modifying files")
+    p_inst_vorpal.add_argument("--json", action="store_true", dest="as_json")
+
+    p_vorpal = sub.add_parser("vorpal", help="index repositories and configure Vorpal MCP across agent harnesses")
+    vorpal_sub = p_vorpal.add_subparsers(dest="vorpal_command", required=True)
+    p_v_index = vorpal_sub.add_parser("index", help="write semantic.tier, exclude .vorpal/ locally, and run `vorpal index`")
+    p_v_index.add_argument("repo", metavar="REPO", nargs="?", default=".", help="repository directory to index (default: current directory)")
+    p_v_index.add_argument("--out", help="explicit index output directory")
+    p_v_index.add_argument("--external", action="store_true", help="store index under $ASTACK_HOME/<project>/vorpal/<repo_slug>")
+    p_v_index.add_argument("--project", help="override project slug for --external layout")
+    p_v_index.add_argument("--tier", choices=VORPAL_TIERS, help="semantic tier to write to semantic.tier (default: settings.json vorpal.semantic_tier or learned)")
+    p_v_index.add_argument("--verify", action="store_true", help="pass --verify to `vorpal index`")
+    p_v_index.add_argument("--settings", help="settings.json path for reading vorpal.semantic_tier")
+    p_v_index.add_argument("--dry-run", action="store_true", help="print planned actions without modifying files or running vorpal")
+    p_v_index.add_argument("--json", action="store_true", dest="as_json")
+
+    p_v_mcp = vorpal_sub.add_parser("configure-mcp", help="configure Vorpal MCP across detected or explicitly selected agent harnesses")
+    p_v_mcp.add_argument("--mode", choices=VORPAL_MCP_MODES, default=None, help="MCP mode: projects (default), per-repo, or cli-only (defaults to settings.json vorpal.mcp_mode)")
+    p_v_mcp.add_argument("--profile", choices=VORPAL_MCP_PROFILES, default=None, help="Vorpal MCP tool profile (default: settings.json vorpal.mcp_profile or full)")
+    p_v_mcp.add_argument("--harness", action="append", nargs="+", default=None, help="target harness(es): all, claude, codex, cursor, antigravity, gemini, devin, pi")
+    p_v_mcp.add_argument("--vorpal-bin", help="explicit path to vorpal binary (default: auto-detected)")
+    p_v_mcp.add_argument("--enroll", action="append", nargs="+", default=None, help="directory path(s) to enroll via `vorpal mcp allow <path>`")
+    p_v_mcp.add_argument("--repo", help="repository path for --mode per-repo (default: current directory)")
+    p_v_mcp.add_argument("--settings", help="settings.json path for reading vorpal.mcp_mode and vorpal.mcp_profile")
+    p_v_mcp.add_argument("--dry-run", action="store_true", help="preview edits without writing files or running enroll")
+    p_v_mcp.add_argument("--json", action="store_true", dest="as_json")
 
     p_lessons = sub.add_parser("lessons", help="resolve or list per-project lessons under ~/.astack/<project>/lessons/<lesson>/LESSON.md")
     lessons_sub = p_lessons.add_subparsers(dest="lessons_command", required=True)
@@ -2663,6 +4425,10 @@ def main(argv=None) -> int:
     p_reviews_path.add_argument("date_time", metavar="DATE_TIME", nargs="?")
     p_reviews_path.add_argument("--new", action="store_true", help="allocate a fresh UTC timestamped review evidence folder")
     p_reviews_path.add_argument("--ensure", action="store_true", help="create directories with user-private permissions and verify writability")
+    p_reviews_ckpt = reviews_sub.add_parser("checkpoint", help="print (and optionally reserve) a durable per-slot checkpoint path under ~/.astack/<project>/reviews/checkpoints/<vector>_YYYY_mm_dd_HH_MM.log")
+    p_reviews_ckpt.add_argument("project", metavar="PROJECT")
+    p_reviews_ckpt.add_argument("vector", metavar="VECTOR")
+    p_reviews_ckpt.add_argument("--ensure", action="store_true", help="create checkpoints directory and atomically reserve a unique checkpoint file")
     p_reviews_list = reviews_sub.add_parser("list", help="list saved review evidence bundles under ~/.astack/*/reviews/<date_time>/")
     p_reviews_list.add_argument("--project", help="filter to one project slug")
     p_reviews_list.add_argument("--limit", type=int, help="maximum number of newest bundles to return")
@@ -2783,12 +4549,20 @@ def main(argv=None) -> int:
         return cmd_doctor(args)
     if args.command == "init-home":
         return cmd_init_home(args)
+    if args.command == "install-vorpal":
+        return cmd_install_vorpal(args)
+    if args.command == "vorpal":
+        return cmd_vorpal_index(args) if args.vorpal_command == "index" else cmd_vorpal_configure_mcp(args)
     if args.command == "lessons":
         return cmd_lessons_path(args) if args.lessons_command == "path" else cmd_lessons_list(args)
     if args.command == "arch":
         return cmd_arch_path(args) if args.arch_command == "path" else cmd_arch_list(args)
     if args.command == "reviews":
-        return cmd_reviews_path(args) if args.reviews_command == "path" else cmd_reviews_list(args)
+        if args.reviews_command == "path":
+            return cmd_reviews_path(args)
+        if args.reviews_command == "checkpoint":
+            return cmd_reviews_checkpoint(args)
+        return cmd_reviews_list(args)
     if args.command == "repros":
         return cmd_repros_path(args) if args.repros_command == "path" else cmd_repros_list(args)
     if args.command == "automations":

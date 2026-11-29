@@ -23,6 +23,7 @@ Lead-only proactive attack, fix, and re-review loop for an existing codebase or 
 ## 2. Attack first via live-adversarial vectored **review**
 
 1. Slice the target into risk-classified vectors, adding a `seams` vector (`blast-radius`) when split. Dispatch blind read-only reviewers from `reviewer_pool` (`adversarial-review`, `astack-review-ledger`).
+   - When **vorpal** is available, map attack surfaces before probing. Use `architecture` entry points, `requests`/`notifies` routes, `data_flow`, and `reachable --direction in|out|both`. Check `similar` (or edge `similar_to` via `reachable --relations similar_to` / `query`) for sibling vulnerabilities. Fall back to `rg` and `git` when absent.
 2. Run real code in approved local dev builds or hosted dev/staging (`test-drive`, `full-spectrum-testing`, `net-trace`). Probe hostile inputs, fuzzing, concurrency storms, crash replay (`safe-to-rerun`), injected faults (`fail-safely`), resource limits, and auth (`least-privilege`).
 3. Reviewers save standalone failing repros under `~/.astack/<project>/repros/` (`astack-tools repros path`) and collected artifacts under `~/.astack/<project>/reviews/<date_time>/` (`astack-tools reviews path`), cleaning temp target state. Rerun every blocking finding, merge by fix-equivalence, and check `no-leaked-secrets` and `technical-writing` drift.
 4. Check stopping conditions after every wave:
@@ -52,4 +53,4 @@ Lead-only proactive attack, fix, and re-review loop for an existing codebase or 
 
 **Done when:** stopping conditions hold, `no-leaked-secrets` and `cleanup` pass, **lookback** is saved, and the plain report cites proven SHAs.
 
-Referenced skills: `review` (`../astack-review/SKILL.md`), `clamber` (`../clamber/SKILL.md`), `lead` (`../astack-lead/SKILL.md`), `slates` (`../slates/SKILL.md`), `lookup` (`../lookup/SKILL.md`), `dagify` (`../dagify/SKILL.md`), `treeify` (`../treeify/SKILL.md`), `benchmarking` (`../benchmarking/SKILL.md`), `lookback` (`../lookback/SKILL.md`), `squish` (`../squish/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `review` (`../astack-review/SKILL.md`), `clamber` (`../clamber/SKILL.md`), `lead` (`../astack-lead/SKILL.md`), `slates` (`../slates/SKILL.md`), `lookup` (`../lookup/SKILL.md`), `vorpal` (`../vorpal/SKILL.md`), `dagify` (`../dagify/SKILL.md`), `treeify` (`../treeify/SKILL.md`), `benchmarking` (`../benchmarking/SKILL.md`), `lookback` (`../lookback/SKILL.md`), `squish` (`../squish/SKILL.md`). Read any cited skill file before acting when its trigger applies.

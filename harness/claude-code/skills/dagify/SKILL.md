@@ -42,6 +42,7 @@ Fill every task's fields:
 
 1. **Draw edges sparingly,** because every extra edge serializes parallel work. Add an edge only when task B needs task A's output or both write the same file or interface (`no-shared-writes`). Order failing test before fix, deletion before reshape, and baseline before optimization.
 2. **Parallelize independent tasks** up to machine capacity (`no-picked-constants`). Follow **lead** for isolated workspaces (**slates** or git worktrees), read-only reviewer separation, watch-and-swap clocks, and cross-harness delegation (`astack-dispatch`).
+   - When **vorpal** is available, use `architecture`, `impact`, and `reachable` to partition disjoint `Writable paths`. Pin `VORPAL_SCOPE_POLICY` per worker lane. Fall back to `rg` and `git` when absent.
 3. **Write the graph** in the program folder (or requested path): every task with its fields, explicit edges, and a Mermaid diagram. Each task must work directly as a worker brief.
 
 ## 4. Review the plan before starting
@@ -65,6 +66,6 @@ Fix review findings and re-check until clear (**address-feedback**). Re-plan if 
 
 **Done when:** all tasks pass **review** and gate checks, justified commits/PRs are squished, and **lookback** captured the lesson.
 
-Referenced skills: `treeify` (`${CLAUDE_SKILL_DIR}/../treeify/SKILL.md`), `plan-it` (`${CLAUDE_SKILL_DIR}/../plan-it/SKILL.md`), `lookup` (`${CLAUDE_SKILL_DIR}/../lookup/SKILL.md`), `safe-to-deploy` (`${CLAUDE_SKILL_DIR}/../safe-to-deploy/SKILL.md`), `lead` (`${CLAUDE_SKILL_DIR}/../lead/SKILL.md`), `slates` (`${CLAUDE_SKILL_DIR}/../slates/SKILL.md`), `review` (`${CLAUDE_SKILL_DIR}/../review/SKILL.md`), `address-feedback` (`${CLAUDE_SKILL_DIR}/../address-feedback/SKILL.md`), `squish` (`${CLAUDE_SKILL_DIR}/../squish/SKILL.md`), `lookback` (`${CLAUDE_SKILL_DIR}/../lookback/SKILL.md`), `make-it-stick` (`${CLAUDE_SKILL_DIR}/../make-it-stick/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `treeify` (`${CLAUDE_SKILL_DIR}/../treeify/SKILL.md`), `plan-it` (`${CLAUDE_SKILL_DIR}/../plan-it/SKILL.md`), `lookup` (`${CLAUDE_SKILL_DIR}/../lookup/SKILL.md`), `safe-to-deploy` (`${CLAUDE_SKILL_DIR}/../safe-to-deploy/SKILL.md`), `lead` (`${CLAUDE_SKILL_DIR}/../lead/SKILL.md`), `slates` (`${CLAUDE_SKILL_DIR}/../slates/SKILL.md`), `vorpal` (`${CLAUDE_SKILL_DIR}/../vorpal/SKILL.md`), `review` (`${CLAUDE_SKILL_DIR}/../review/SKILL.md`), `address-feedback` (`${CLAUDE_SKILL_DIR}/../address-feedback/SKILL.md`), `squish` (`${CLAUDE_SKILL_DIR}/../squish/SKILL.md`), `lookback` (`${CLAUDE_SKILL_DIR}/../lookback/SKILL.md`), `make-it-stick` (`${CLAUDE_SKILL_DIR}/../make-it-stick/SKILL.md`). Read any cited skill file before acting when its trigger applies.
 
 <!-- Adapts pstack's figure-it-out skill and its sequence-verifiable-units principle (MIT, Copyright (c) 2026 Lauren Tan). See NOTICE.md. -->

@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Thin CLI entrypoint for `astack-clamber-ledger` (implementation lives in `lib/astack_clamber/`).
+
+Usage:
+  astack-clamber-ledger [INPUT.json | -] [--settings PATH] [--receipts PATH ...] [--json | --markdown | --lanes]
+
+Exit codes:
+  0 = evaluated successfully
+  2 = invalid input, schema error, or unapproved worker/researcher model
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+def _bootstrap_lib() -> None:
+    here = Path(__file__).resolve().parent
+    for candidate in (here.parent / "lib", here / "_astack_lib"):
+        if (candidate / "astack_clamber" / "__init__.py").is_file():
+            path_str = str(candidate)
+            if path_str not in sys.path:
+                sys.path.insert(0, path_str)
+            return
+
+
+_bootstrap_lib()
+from astack_clamber import evaluate_clamber_ledger, format_markdown  # noqa: E402
+from astack_ledger import ValidationError, enforce_settings_pool, load_dispatch_receipts  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Evaluate vectored, pooled `clamber` optimization waves: concentration-scaled worker/researcher "
+            "allocation, Mann-Whitney U + Brown-Forsythe + Holm-Bonferroni, Amdahl checks, guardrails, and grafting."
+        ),
+    )
+    parser.add_argument("input", nargs="?", default="-", help="Path to clamber ledger JSON file, or '-' for stdin (default: -)")
+    parser.add_argument("--settings", default="", help="Optional settings.json path to load/enforce user-approved worker_pool and researcher_pool")
+    parser.add_argument("--receipts", action="append", default=[], help="Optional dispatch receipt file or directory (repeatable)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+    mode.add_argument("--markdown", action="store_true", help="Emit Markdown scoreboard (default)")
+    mode.add_argument("--lanes", action="store_true", help="Emit append-only LANES.md log lines")
+    args = parser.parse_args(argv)
+
+    try:
+        external_receipts = load_dispatch_receipts(args.receipts) if args.receipts else []
+        raw_text = sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+        if args.settings:
+            enforce_settings_pool(payload, args.settings, "worker")
+            enforce_settings_pool(payload, args.settings, "researcher")
+        result = evaluate_clamber_ledger(payload, external_receipts=external_receipts)
+    except (OSError, json.JSONDecodeError, ValidationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+    elif args.lanes:
+        for line in result["lanes_log_lines"]:
+            print(line)
+    else:
+        print(format_markdown(result), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

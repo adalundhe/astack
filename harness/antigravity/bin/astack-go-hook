@@ -27,6 +27,8 @@ for arg in "$@"; do
     *)
       case "$arg" in
         --harness|--event) prev="$arg" ;;
+        --harness=*) harness="${arg#--harness=}" ;;
+        --event=*) hook_event="${arg#--event=}" ;;
       esac
       ;;
   esac
@@ -37,6 +39,8 @@ fail_open() {
     printf '{"continue": true}\n'
   elif [ "$harness" = "cursor" ] && { [ "$hook_event" = "beforeShellExecution" ] || [ "$hook_event" = "beforeReadFile" ]; }; then
     printf '{"permission": "allow"}\n'
+  elif [ "$harness" = "antigravity" ] && [ "$hook_event" = "PreToolUse" ]; then
+    printf '{"decision": "allow"}\n'
   elif [ "$harness" = "antigravity" ] || [ "$harness" = "cursor" ]; then
     printf '{}\n'
   fi

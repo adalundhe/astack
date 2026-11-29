@@ -1,6 +1,6 @@
 ---
 name: astack-go
-description: "Single entry point for astack; routes on demand by path to all 97 hidden workflows and coding rules. Use before any review, bug, refactor, build, plan, test, benchmark, research, or catch-up task."
+description: "Single entry point for astack; routes on demand by path to all 98 hidden workflows and coding rules. Use before any review, bug, refactor, build, plan, test, benchmark, research, or catch-up task."
 ---
 
 # Go mode
@@ -11,7 +11,7 @@ Hidden skills stay out of the catalog to save context, so `Skill` tool calls on 
 
 ## Startup (and every new prompt or compaction)
 
-1. **Assume Lead and read settings.** Load `~/.config/astack/settings.json` for timers (`60/30/30/5/5` defaults), `roles`, `reviewer_pool` (session model if unset), `autonomy`, and `automation.mode`. Run `astack-tools skills list --role lead` once per session or compaction. Load `../astack-lead/SKILL.md` and triggered skills before acting, and report unreachable models instead of substituting.
+1. **Assume Lead and read settings.** Load `~/.config/astack/settings.json` for timers (`60/30/30/5/5` defaults), `roles`, `reviewer_pool` (session model if unset), `autonomy`, `automation.mode`, and `vorpal`. Run `astack-tools skills list --role lead` once per session or compaction. Load `../astack-lead/SKILL.md` and triggered skills before acting, and report unreachable models instead of substituting.
 2. **Route immediately as Lead.** Read matching playbooks before touching code—never revert to solo ad-hoc coding. When the user is unfamiliar with an area, technology, or tool choice, start with **idk**. When the user brings an unshaped idea or wants to design or plan something before building, start with **plan-it** before slicing tasks. On any reported issue, error, crash, or regression, default to **bugbash** immediately (fall back directly to **find-it** -> **fix-it** only on a single-agent host or trivial typo). Verify merge claims via **lead** (`astack-check-gates`, `astack-verify-merge`, **review**).
 3. **Core habits.** Work -> robust -> fast on the real system. Check context, lessons, and tools first (**rtfm**, **lookup**, **analyze-environment**; read-only probes are always allowed). When `~/.astack/<project_name>/` does not exist yet (first astack run in this project), `astack-tools skills list --role <role>` promotes **analyze-environment** to required for Lead, Researcher, Worker, and Reviewer—run it early and save durable notes under `~/.astack/<project_name>/docs/`. Under `unattended`, run `autonomy.allow` actions without asking (**decisions-in-plain-words**). State contradictions plainly (**wat**), and never list internal harness state in `"Open Items"`. Run **bap** immediately when reminded twice, and close completed DAGs, trees, and reviews with **lookback** into `~/.astack/<project>/lessons/<lesson>/LESSON.md`.
 
@@ -51,12 +51,13 @@ Read matching skill file(s) before starting:
   - Discover CLIs, APIs, MCPs, contexts (`TOOLS.md`): `../analyze-environment/SKILL.md`
   - Discover & build verified env connection tooling: `../jack-in/SKILL.md`
   - Codebase walkthrough (`file:line`): `../how-it-works/SKILL.md`
+  - Code graph, scoped search & safe rewrites (vorpal): `../vorpal/SKILL.md`
   - Mermaid state/failure diagrams: `../show-the-states/SKILL.md`
   - Graded primary-source research (A–F): `../research-this/SKILL.md`
   - Tighten a task brief: `../deeper/SKILL.md`
   - Throwaway prototype/mockup: `../play-with-me/SKILL.md`
   - Explain unfamiliar concepts: `../talk-to-me/SKILL.md`
-  - Unfamiliar area, tool, or discipline (research + visuals + interactive demo): `../idk/SKILL.md`
+  - Unfamiliar area/tool (research + visuals + demo): `../idk/SKILL.md`
   - Minimal-surface next-step features (`stepped-complexity` + `delight-users`): `../next-step/SKILL.md`
   - Architecture decision document (`AD_<N>.md`): `../create-adc/SKILL.md`
 - **Optimize & experiment:**
@@ -67,7 +68,7 @@ Read matching skill file(s) before starting:
   - Step-by-step perf loop: `../clamber/SKILL.md`
   - Parallel competing architectures: `../swarm-hypothesis/SKILL.md`
 - **Test, debug, verify:**
-  - Default lead vectored bug workflow (risk-scaled reviewers + worker fix + proof): `../bugbash/SKILL.md`
+  - Vectored bug workflow (reviewers + worker fix + proof): `../bugbash/SKILL.md`
   - Proactive red-team review -> fix -> re-review loop (pairs with `clamber`): `../redteam/SKILL.md`
   - Live infra/systems incident triage: `../triage/SKILL.md`
   - Network/DNS/edge/firewall/flow-log/TLS/packet tracing: `../net-trace/SKILL.md`
@@ -237,6 +238,7 @@ Every skill has an owner: **required** = load in full before starting; **when it
 | `/treeify` | when it applies | – | when it applies | when it applies |
 | `/triage` | when it applies | when it applies | when it applies | when it applies |
 | `/unland` | when it applies | when it applies | when it applies | when it applies |
+| `/vorpal` | when it applies | when it applies | when it applies | when it applies |
 | `/wat` | required | when it applies | when it applies | when it applies |
 | `/watch-pr` | when it applies | – | – | – |
 | `/werkflow` | when it applies | when it applies | – | – |

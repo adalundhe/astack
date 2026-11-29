@@ -10,10 +10,10 @@ When no single design is clearly best, build competing approaches and measure th
 
 **Skip if obvious:** when prior art or constraints pick one clear design, build it directly instead of spawning parallel variants.
 
-1. **Research prior art (`research-this`):** survey competing implementations, algorithms, and references. Grade every source by quality.
+1. **Research prior art (`research-this`):** survey competing implementations, algorithms, and references—fanning out across `researcher_pool` when configured. Grade every source by quality.
 2. **Architect distinct candidates (any number $k \ge 2$):** combine strong ideas from prior art and target the real bottlenecks. **Researchers** stay strictly read-only. They determine and architect each candidate POC (interfaces, data structures, risks, measurement plan) and hand specs to Lead for worker implementation.
-3. **Build candidates via workers:**
-   - **Lead:** dispatch one `astack-worker` per candidate (including hybrids) in isolated **slates** volumes or git worktrees under **lead**'s watch-and-swap clocks.
+3. **Build candidates via pooled workers (`worker_pool`):**
+   - **Lead:** dispatch one `astack-worker` per candidate (drawing from `worker_pool` when configured, or `roles.worker` otherwise) in isolated **slates** volumes or git worktrees under **lead**'s watch-and-swap clocks. Never dispatch outside the approved pool.
    - **Workers:** build your assigned candidate without spawning subagents. If tasked to compare options locally, prototype them sequentially in your own writable workspace.
 4. **Measure, graft, and delete losers (`ab-test`, `benchmarking`):** follow `ab-test` and `benchmarking` (quiesced hosts, alternating rounds, Holm–Bonferroni, graft-then-delete), keeping **review** strictly after benchmarking finishes.
 5. **Don't duck hard designs:** if the winning approach is harder to build, still build it properly. Make it work, then robust, then fast.

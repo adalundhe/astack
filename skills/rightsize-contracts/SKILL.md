@@ -24,6 +24,7 @@ Trace every catalogued touchpoint against tests, documentation, examples, logs a
 
 - Cite exact `file:line` contract definitions alongside the real use cases they serve.
 - Flag orphaned, duplicated, or undocumented touchpoints explicitly.
+- When **vorpal** is available, audit public surface via MCP `graph` (`callers`/`refs`/`importers`) with `scope: {exported: true}` (CLI `--exported` only works on `vorpal graph dead`). Check MCP `graph(..., mentions: true)` for unused or over-broad exports. Fall back to `rg` and `git` when absent.
 
 ## 3. Order use cases on the stepped-complexity ladder
 

@@ -289,7 +289,7 @@ def check_host_home_leak(event: Dict[str, Any], *, host_home: Optional[Path] = N
 
 def format_pre_tool_output(harness: str, event_name: str, deny_reason: Optional[str]) -> Dict[str, Any]:
     if harness == "antigravity":
-        return {"decision": "deny", "reason": deny_reason} if deny_reason else {}
+        return {"decision": "deny", "reason": deny_reason} if deny_reason else {"decision": "allow"}
     if harness == "cursor":
         if deny_reason:
             return {"permission": "deny", "user_message": deny_reason, "agent_message": deny_reason}

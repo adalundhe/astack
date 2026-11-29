@@ -10,7 +10,7 @@ Split monolithic code into single-purpose modules that test and swap cleanly. Pr
 
 ## Design the seams (Workers and Lead)
 
-1. **Map responsibilities (`how-it-works`):** list each job, owned data, call graph, and where state lives (`show-the-states`).
+1. **Map responsibilities (`how-it-works`):** list each job, owned data, call graph, and where state lives (`show-the-states`). When **vorpal** is available, find seam candidates with `architecture`, `changes_with`, and `query`. Measure seam leakage via MCP `scope(within: ...)` and `outsideScopeByDir` (CLI `vorpal graph` emits `outsideScope` count only; CLI `impact` emits neither). Fall back to `rg` and `git` when absent.
 2. **Pin behavior first:** add external behavior tests (`tests-assert-behaviour`) that stay green unchanged, because unpinned moves hide regressions.
 3. **Cut along domain seams, not technical layers.** Group code by job and owned data. Untangle shared mutable state and hidden state machines first (`minimize-state-stores`, `no-shared-writes`, `no-implicit-states`).
 4. **Keep each module tight:** give each module one job, owned data, a narrow interface, and hidden internals. Enforce acyclic dependencies, isolate I/O (`check-your-boundaries`), and add traits only at real boundaries.

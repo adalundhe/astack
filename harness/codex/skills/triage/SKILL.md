@@ -22,6 +22,7 @@ Inspect recent changes near onset with safe read-only probes:
 - app, container, serverless, or edge deploys, GitOps syncs, and feature-flag flips;
 - IaC applies, IAM/security merges, DNS/CDN/WAF/routing edits, and secret or TLS rotations;
 - platform audit logs, autoscaling events, and upstream provider status or quota changes.
+- **Code-graph correlation** (**vorpal**, optional): map failing endpoints and symbols with `requests`/`notifies` and `reachable`. Check `impact --since` and `observed` traces, or fall back to `rg` and `git`.
 
 ## 3. Isolate systematically across layers (read-only probes)
 
@@ -49,4 +50,4 @@ Cite the exact command and observed output for every claim (`ran` vs. `read`). N
 - **Isolated layer & root cause:** proven failing layer vs. ruled-out layers with `ran` evidence.
 - **Mitigation & handoff:** safest reversible step (if degraded) and permanent fix handoff (`bugbash` or runbook/telemetry owner).
 
-Referenced skills: `bugbash` (`../bugbash/SKILL.md`), `analyze-environment` (`../analyze-environment/SKILL.md`), `decisions-in-plain-words` (`../decisions-in-plain-words/SKILL.md`), `no-leaked-secrets` (`../no-leaked-secrets/SKILL.md`), `cleanup` (`../cleanup/SKILL.md`), `lookback` (`../lookback/SKILL.md`). Read any cited skill file before acting when its trigger applies.
+Referenced skills: `bugbash` (`../bugbash/SKILL.md`), `analyze-environment` (`../analyze-environment/SKILL.md`), `decisions-in-plain-words` (`../decisions-in-plain-words/SKILL.md`), `no-leaked-secrets` (`../no-leaked-secrets/SKILL.md`), `cleanup` (`../cleanup/SKILL.md`), `vorpal` (`../vorpal/SKILL.md`), `lookback` (`../lookback/SKILL.md`). Read any cited skill file before acting when its trigger applies.
