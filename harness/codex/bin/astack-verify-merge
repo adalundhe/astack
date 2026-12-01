@@ -16,9 +16,28 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 
-def git(repo, *args, stdin=None):
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, input=stdin)
+
+def _bootstrap_lib():
+    here = Path(__file__).resolve().parent
+    for candidate in (here.parent / "lib", here / "_astack_lib"):
+        if (candidate / "astack_tls.py").is_file():
+            path_str = str(candidate)
+            if path_str not in sys.path:
+                sys.path.insert(0, path_str)
+            return
+
+
+_bootstrap_lib()
+try:
+    import astack_tls
+except ImportError:
+    astack_tls = None
+
+
+def git(repo, *args, stdin=None, env=None):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, input=stdin, env=env)
 
 
 def cache_dir():
@@ -32,7 +51,15 @@ def fetch_target(repo, target):
     remote, _, branch = target.partition("/")
     if not branch or remote not in git(repo, "remote").stdout.split():
         return None
-    result = git(repo, "fetch", "--quiet", remote)
+    fetch_env = None
+    if astack_tls is not None and not (os.environ.get("GIT_SSL_CAINFO") or "").strip():
+        try:
+            cfg = astack_tls.resolve_tls_config()
+            if cfg.ca_bundle is not None and cfg.ca_bundle_source in ("ASTACK_CA_BUNDLE", "settings:tls.ca_bundle"):
+                fetch_env = astack_tls.subprocess_tls_env(os.environ, tool="git")
+        except astack_tls.TLSConfigError as exc:
+            return str(exc)
+    result = git(repo, "fetch", "--quiet", remote, env=fetch_env)
     return None if result.returncode == 0 else result.stderr.strip() or f"git fetch {remote} failed"
 
 

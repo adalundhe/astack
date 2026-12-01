@@ -7,6 +7,7 @@ import email.utils
 import gzip
 import io
 import json
+from pathlib import Path
 import random
 import re
 import time
@@ -14,11 +15,13 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
+import astack_tls
 from astack_tickets.models import (
     BadInputError,
     TrackerAuthError,
     TrackerNotFoundError,
     TrackerRateLimitError,
+    TrackerTLSError,
     TrackerTransientError,
     USER_AGENT,
     parse_iso_timestamp,
@@ -350,6 +353,7 @@ class GoodCitizenHTTPClient:
         timeout: float = 30.0,
         initial_etags: Optional[Dict[str, str]] = None,
         opener: Optional[Callable[[urllib_request.Request, float], Any]] = None,
+        settings_path: Optional[Path] = None,
     ) -> None:
         self.governor = governor
         self.default_headers = dict(default_headers or {})
@@ -358,6 +362,7 @@ class GoodCitizenHTTPClient:
         self._last_modified: Dict[str, str] = {}
         self._cache: Dict[str, bytes] = {}
         self._opener = opener
+        self.settings_path: Optional[Path] = Path(settings_path).expanduser() if settings_path else None
 
     def export_etags(self) -> Dict[str, str]:
         return dict(self._etags)
@@ -395,11 +400,11 @@ class GoodCitizenHTTPClient:
         now = time.time()
 
         try:
-            resp_obj = (
-                self._opener(req, self.timeout)
-                if self._opener
-                else urllib_request.urlopen(req, timeout=self.timeout)
-            )
+            if self._opener:
+                resp_obj = self._opener(req, self.timeout)
+            else:
+                ssl_ctx = astack_tls.build_ssl_context(settings_path=self.settings_path)
+                resp_obj = urllib_request.urlopen(req, timeout=self.timeout, context=ssl_ctx)
             with resp_obj as resp:
                 status = getattr(resp, "status", 200)
                 resp_headers = {k: v for k, v in resp.headers.items()}
@@ -440,6 +445,10 @@ class GoodCitizenHTTPClient:
                 f"HTTP {status} error on {url}: {sanitize_text(body_text, 200, single_line=True)}"
             )
         except (urllib_error.URLError, TimeoutError, OSError) as err:
+            if astack_tls.is_cert_verification_error(err):
+                raise TrackerTLSError(
+                    astack_tls.format_tls_error(url, err, settings_path=self.settings_path)
+                ) from err
             raise TrackerTransientError(f"network error on {url}: {err}")
 
         self.governor.observe_headers(resp_headers, now=now)

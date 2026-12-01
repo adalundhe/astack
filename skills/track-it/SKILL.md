@@ -13,7 +13,7 @@ Only the Lead updates the tracker, because parallel worker edits create duplicat
 ## 1. Confirm tracker and credentials
 
 1. **Identify the tracker.** Use what the person named, or infer it from commits, PR links, and branch names. Ask if none exists while continuing unblocked work.
-2. **Verify credentials read-only.** Run `astack-watch-tickets auth-check --tracker <tracker> --json` (or the tracker's authenticated CLI). If auth fails, isolate the human login step (**decisions-in-plain-words**). Never retry bad credentials.
+2. **Verify credentials read-only.** Run `astack-watch-tickets auth-check --tracker <tracker> --json` (or the tracker's authenticated CLI). If auth fails, isolate the human login step (**decisions-in-plain-words**). Never retry bad credentials. On Zscaler or corporate TLS cert errors (exit `2`), check `astack-tools doctor --json` and set `ASTACK_EXTRA_CA_CERTS`, `ASTACK_CA_BUNDLE`, `ASTACK_TLS_STRICT=0`, or `~/.config/astack/settings.json` `"tls"`.
 
 ## 2. Spec -> Blocked-Tickets flow
 

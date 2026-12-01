@@ -13,6 +13,7 @@ Map the local runtime, CLIs, APIs, MCP servers, and access paths for the task. P
 2. **Probe safely—read-only checks are always allowed:**
    - Check OS, CPU architecture, runtimes, MCP tools, and CLIs across `PATH` and standard user dirs (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`).
    - **Code-graph probe** (**vorpal**, optional): check `vorpal` via `astack-tools doctor --json`. Record version, `schema`/`coverage`, and `architecture` hubs. Note enrolled MCP status in `TOOLS.md` and `~/.astack/<project>/docs/`. Fall back to `rg` and `git` when absent.
+   - **Corporate TLS / Zscaler:** inspect `astack-tools doctor --json` on corporate proxy HTTPS failures. It reports offline `tls` settings, active CA sources, and warnings.
    - Verify active target contexts for every cloud, edge/DNS/CDN, cluster, or IaC tool from repo configs (account, zone, cluster/namespace, workspace—illustrative, never exhaustive). Record them in `<program>/TOOLS.md`, because an unchecked context can mutate the wrong environment.
    - Run strictly read-only, non-locking auth/version/status probes (forge `auth status`, cloud identity check, cluster `diff`, read-only `GET`). Do not run `terraform init` or `terraform plan` during discovery without explicit scope—`init` writes local files and `plan` takes remote state locks and executes external data sources (`safe-iac`).
    - Classify each tool:

@@ -69,6 +69,31 @@ try:
 except ModuleNotFoundError:
     tomllib = None  # type: ignore[assignment]
 
+sys.dont_write_bytecode = True
+
+
+def _bootstrap_lib() -> None:
+    here = Path(__file__).resolve().parent
+    for candidate in (here.parent / "lib", here / "_astack_lib"):
+        if (candidate / "astack_tls.py").is_file():
+            path_str = str(candidate)
+            if path_str not in sys.path:
+                sys.path.insert(0, path_str)
+            return
+
+
+_bootstrap_lib()
+try:
+    import astack_tls  # noqa: E402
+except ImportError:
+    astack_tls = None  # type: ignore[assignment]
+
+
+def _tls_config_error_types() -> tuple[type[BaseException], ...]:
+    if astack_tls is not None:
+        return (astack_tls.TLSConfigError,)
+    return ()
+
 CORE_PACKAGES = ("taskex", "orchestral", "werkflow")
 STANDARD_MODULES = (
     "werkflow-shell",
@@ -2692,8 +2717,12 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-def _http_urlopen(req: urllib.request.Request, *, timeout: int = 30):
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
+def _http_urlopen(req: urllib.request.Request, *, timeout: int = 30, settings_path: Path | None = None):
+    handlers: list[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
+    if astack_tls is not None:
+        ssl_ctx = astack_tls.build_ssl_context(settings_path=settings_path)
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
     return opener.open(req, timeout=timeout)
 
 
@@ -2714,12 +2743,19 @@ def _build_http_request(url: str, *, accept_json: bool = False) -> urllib.reques
     return req
 
 
-def _fetch_vorpal_latest_release(api_url: str, *, timeout: int = 30) -> dict[str, object]:
+def _fetch_vorpal_latest_release(
+    api_url: str,
+    *,
+    timeout: int = 30,
+    settings_path: Path | None = None,
+) -> dict[str, object]:
     req = _build_http_request(api_url, accept_json=True)
     try:
-        with _http_urlopen(req, timeout=timeout) as resp:
+        with _http_urlopen(req, timeout=timeout, settings_path=settings_path) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except (urllib.error.URLError, OSError) as exc:
+        if astack_tls is not None and astack_tls.is_cert_verification_error(exc):
+            raise RuntimeError(astack_tls.format_tls_error(api_url, exc, settings_path=settings_path)) from exc
         raise RuntimeError(f"failed to query Vorpal releases API ({api_url}): {exc}") from exc
     try:
         data = json.loads(raw)
@@ -2736,7 +2772,12 @@ def _fetch_vorpal_latest_release(api_url: str, *, timeout: int = 30) -> dict[str
     return data
 
 
-def inspect_vorpal(*, check_updates: bool = False, api_url: str | None = None) -> dict[str, object]:
+def inspect_vorpal(
+    *,
+    check_updates: bool = False,
+    api_url: str | None = None,
+    settings_path: Path | None = None,
+) -> dict[str, object]:
     vorpal_path = find_cli(("vorpal",))
     found = vorpal_path is not None
     version: str | None = None
@@ -2753,7 +2794,7 @@ def inspect_vorpal(*, check_updates: bool = False, api_url: str | None = None) -
     if check_updates:
         url = _vorpal_api_url(api_url)
         try:
-            rel = _fetch_vorpal_latest_release(url, timeout=15)
+            rel = _fetch_vorpal_latest_release(url, timeout=15, settings_path=settings_path)
             latest_tag = str(rel["tag_name"])
             latest_ver = _extract_version_str(latest_tag) or latest_tag.lstrip("v")
             info["latest_version"] = latest_ver
@@ -2839,7 +2880,14 @@ def _extract_asset_sha256(asset: dict[str, object]) -> str:
     return m.group(1).lower()
 
 
-def _download_verified_binary(download_url: str, expected_sha256: str, dest: Path, asset_name: str) -> tuple[str, str]:
+def _download_verified_binary(
+    download_url: str,
+    expected_sha256: str,
+    dest: Path,
+    asset_name: str,
+    *,
+    settings_path: Path | None = None,
+) -> tuple[str, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     tmp_suffix = ".astack-tmp.exe" if os.name == "nt" else ".astack-tmp"
@@ -2853,13 +2901,20 @@ def _download_verified_binary(download_url: str, expected_sha256: str, dest: Pat
             tmp_path = Path(tf.name)
             hasher = hashlib.sha256()
             req = _build_http_request(download_url)
-            with _http_urlopen(req, timeout=120) as resp:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    tf.write(chunk)
+            try:
+                with _http_urlopen(req, timeout=120, settings_path=settings_path) as resp:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        tf.write(chunk)
+            except (urllib.error.URLError, OSError) as exc:
+                if astack_tls is not None and astack_tls.is_cert_verification_error(exc):
+                    raise RuntimeError(
+                        astack_tls.format_tls_error(download_url, exc, settings_path=settings_path)
+                    ) from exc
+                raise
             tf.flush()
             os.fsync(tf.fileno())
         actual_sha = hasher.hexdigest().lower()
@@ -2894,6 +2949,7 @@ def _download_verified_binary(download_url: str, expected_sha256: str, dest: Pat
 
 def cmd_install_vorpal(args) -> int:
     api_url = _vorpal_api_url(args.api_url)
+    settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
     explicit_dest = args.dest is not None
     dest = Path(args.dest).expanduser() if explicit_dest else _default_vorpal_dest()
     if dest.exists() and dest.is_dir():
@@ -2907,7 +2963,7 @@ def cmd_install_vorpal(args) -> int:
     installed_ver = _probe_vorpal_version(existing_bin)[0] if existing_bin else None
 
     try:
-        release = _fetch_vorpal_latest_release(api_url)
+        release = _fetch_vorpal_latest_release(api_url, settings_path=settings_path)
         latest_tag = str(release["tag_name"]).strip()
         latest_ver = _extract_version_str(latest_tag) or latest_tag.lstrip("v")
         candidates = _vorpal_platform_asset_candidates()
@@ -2918,6 +2974,9 @@ def cmd_install_vorpal(args) -> int:
         if not download_url:
             raise RuntimeError(f"release asset {asset_name!r} is missing 'browser_download_url'")
         _build_http_request(download_url)
+    except _tls_config_error_types() as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except (RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -2973,7 +3032,16 @@ def cmd_install_vorpal(args) -> int:
         result["verified"] = True
     else:
         try:
-            _, smoke_raw = _download_verified_binary(download_url, expected_sha, dest, asset_name)
+            _, smoke_raw = _download_verified_binary(
+                download_url,
+                expected_sha,
+                dest,
+                asset_name,
+                settings_path=settings_path,
+            )
+        except _tls_config_error_types() as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         except (RuntimeError, ValueError, urllib.error.URLError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -2988,7 +3056,22 @@ def cmd_install_vorpal(args) -> int:
 
     if args.enable_encoder:
         try:
-            enc_proc = subprocess.run([str(dest), "enable", args.enable_encoder], capture_output=True, text=True, timeout=300)
+            enc_env = (
+                astack_tls.subprocess_tls_env(os.environ, settings_path=settings_path, tool="vorpal")
+                if astack_tls is not None
+                else None
+            )
+        except _tls_config_error_types() as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        try:
+            enc_proc = subprocess.run(
+                [str(dest), "enable", args.enable_encoder],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                env=enc_env,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"error: failed to run `{dest} enable {args.enable_encoder}`: {exc}", file=sys.stderr)
             return 1
@@ -3463,7 +3546,12 @@ def cmd_vorpal_configure_mcp(args) -> int:
     return 0
 
 
-def inspect_venv(venv: Path, *, check_updates: bool = False) -> dict:
+def inspect_venv(
+    venv: Path,
+    *,
+    check_updates: bool = False,
+    settings_path: Path | None = None,
+) -> dict:
     py = venv_bin(venv, "python")
     wf_cli = venv_bin(venv, "werkflow")
     uv = find_uv()
@@ -3474,7 +3562,12 @@ def inspect_venv(venv: Path, *, check_updates: bool = False) -> dict:
     harnesses = detect_harnesses()
     claude_settings = inspect_claude_settings()
     home_info = inspect_astack_home()
-    vorpal_info = inspect_vorpal(check_updates=check_updates)
+    vorpal_info = inspect_vorpal(check_updates=check_updates, settings_path=settings_path)
+    tls_info = (
+        astack_tls.inspect_tls(settings_path=settings_path)
+        if astack_tls is not None
+        else {"available": False, "config_error": "astack_tls module not found"}
+    )
     py_exists = _is_file_safe(py)
     wf_exists = _is_file_safe(wf_cli)
     info = {
@@ -3485,6 +3578,7 @@ def inspect_venv(venv: Path, *, check_updates: bool = False) -> dict:
         "harnesses": harnesses,
         "claude_settings": claude_settings,
         "vorpal": vorpal_info,
+        "tls": tls_info,
         "venv": str(venv),
         "venv_exists": py_exists,
         "python": str(py) if py_exists else None,
@@ -3542,7 +3636,12 @@ def uv_install_hint() -> str:
 
 
 def cmd_doctor(args) -> int:
-    info = inspect_venv(args.venv, check_updates=bool(getattr(args, "check_updates", False)))
+    settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
+    info = inspect_venv(
+        args.venv,
+        check_updates=bool(getattr(args, "check_updates", False)),
+        settings_path=settings_path,
+    )
     core_ok = all(info["packages"].get(p) for p in CORE_PACKAGES)
     if args.as_json:
         print(json.dumps({**info, "core_ready": core_ok}, indent=2))
@@ -3598,6 +3697,29 @@ def cmd_doctor(args) -> int:
     print(f"  mcp configured: {', '.join(configured_h) if configured_h else 'none'}")
     if detected_unconf:
         print(f"  mcp detected (not configured): {', '.join(detected_unconf)} (run `astack-tools vorpal configure-mcp`)")
+    tls_info = info.get("tls") or {}
+    if tls_info:
+        print("\nTLS")
+        if tls_info.get("config_error"):
+            print(f"  config error: {tls_info['config_error']}")
+        else:
+            py_v = tls_info.get("python_version") or "unknown"
+            ssl_v = tls_info.get("openssl_version") or "unknown"
+            print(f"  runtime: Python {py_v} ({ssl_v})")
+            ca_line = str(tls_info.get("ca_source") or "unknown")
+            if tls_info.get("ca_bundle"):
+                ca_line += f" ({tls_info['ca_bundle']})"
+            print(f"  ca store: {ca_line}")
+            extra_certs = tls_info.get("extra_ca_certs") or []
+            if extra_certs:
+                print(f"  extra ca certs: {len(extra_certs)} ({', '.join(extra_certs)})")
+            print(
+                f"  strict x509: {tls_info.get('strict_x509')} "
+                f"(effective={tls_info.get('effective_verify_x509_strict')}, "
+                f"truststore={'available' if tls_info.get('truststore_available') else 'not installed'})"
+            )
+            for warn in tls_info.get("warnings") or []:
+                print(f"  warning: {warn}")
     print("\nCore packages")
     caps = info["capabilities"]
     orch_feats = []
@@ -3675,12 +3797,24 @@ def cmd_install(args) -> int:
             print(" ".join(cmd))
         return 0
 
+    settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
+    uv_env = None
+    pip_env = None
+    if astack_tls is not None:
+        try:
+            uv_env = astack_tls.subprocess_tls_env(os.environ, settings_path=settings_path, tool="uv")
+            pip_env = astack_tls.subprocess_tls_env(os.environ, settings_path=settings_path, tool="pip")
+        except _tls_config_error_types() as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     args.venv.parent.mkdir(parents=True, exist_ok=True)
     for cmd in commands:
-        result = subprocess.run(cmd)
+        cmd_env = uv_env if (uv and cmd and cmd[0] == uv) else pip_env
+        result = subprocess.run(cmd, env=cmd_env)
         if result.returncode != 0:
             return result.returncode
-    return cmd_doctor(argparse.Namespace(venv=args.venv, as_json=False))
+    return cmd_doctor(argparse.Namespace(venv=args.venv, as_json=False, settings=getattr(args, "settings", None)))
 
 
 def _dir_on_path(target_dir: Path) -> bool:
@@ -4352,6 +4486,7 @@ def main(argv=None) -> int:
     p_doc = sub.add_parser("doctor", aliases=["status"], help="check uv, Python >=3.11, PATH, ~/.astack, vorpal, and installed automation tools")
     p_doc.add_argument("--venv", type=Path, default=default_venv())
     p_doc.add_argument("--check-updates", action="store_true", help="query GitHub latest release to check for Vorpal updates (offline by default)")
+    p_doc.add_argument("--settings", help="path to settings.json (default: ~/.config/astack/settings.json)")
     p_doc.add_argument("--json", action="store_true", dest="as_json")
 
     p_home = sub.add_parser("init-home", help="create and verify ~/.astack ($HOME/.astack or %%USERPROFILE%%\\.astack) with user-private permissions")
@@ -4367,6 +4502,7 @@ def main(argv=None) -> int:
     p_inst_vorpal.add_argument("--check", action="store_true", help="compare installed Vorpal version against latest release without installing")
     p_inst_vorpal.add_argument("--enable-encoder", choices=VORPAL_ENCODERS, help="enable neural semantic encoder after install (semantic-f16 or semantic-f32)")
     p_inst_vorpal.add_argument("--api-url", help="override GitHub releases/latest API URL (or set ASTACK_VORPAL_API_URL)")
+    p_inst_vorpal.add_argument("--settings", help="path to settings.json (default: ~/.config/astack/settings.json)")
     p_inst_vorpal.add_argument("--dry-run", action="store_true", help="resolve release and verify digest presence without downloading or modifying files")
     p_inst_vorpal.add_argument("--json", action="store_true", dest="as_json")
 
@@ -4497,6 +4633,7 @@ def main(argv=None) -> int:
     p_inst.add_argument("--modules", help="comma-separated extra werkflow modules (e.g. docker,jira)")
     p_inst.add_argument("--from-github", action="store_true", help="install from GitHub main instead of PyPI")
     p_inst.add_argument("--python", help="Python version/interpreter spec for uv or venv (>=3.11)")
+    p_inst.add_argument("--settings", help="path to settings.json (default: ~/.config/astack/settings.json)")
     p_inst.add_argument("--dry-run", action="store_true", help="print commands without executing")
 
     p_link = sub.add_parser("link-bin", help="put launchers for (or copies of) the astack-* CLI scripts onto PATH (default ~/.local/bin)")

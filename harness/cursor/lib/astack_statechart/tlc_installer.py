@@ -13,10 +13,13 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+
+import astack_tls
 
 DEFAULT_TLC_VERSION = "1.7.4"
 DEFAULT_TLC_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
@@ -114,6 +117,7 @@ def install_tlc(
     expected_sha256: str | None = None,
     force: bool = False,
     timeout: float = 120.0,
+    settings_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Download, verify, and atomically install tla2tools.jar. Idempotent and crash-safe."""
     target = (dest or default_tlc_jar_path()).expanduser().resolve()
@@ -151,16 +155,34 @@ def install_tlc(
             source_url,
             headers={"User-Agent": "astack-statechart/1.0 (https://github.com/adalundhe/astack)"},
         )
+        scheme = urllib.parse.urlparse(source_url).scheme.lower()
+        ssl_ctx = (
+            astack_tls.build_ssl_context(settings_path=settings_path)
+            if scheme in ("https", "http")
+            else None
+        )
         hasher = hashlib.sha256()
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp_path, "wb") as out:
+        resp_cm = (
+            urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx)
+            if ssl_ctx is not None
+            else urllib.request.urlopen(req, timeout=timeout)
+        )
+        with resp_cm as resp, open(tmp_path, "wb") as out:
             while True:
                 chunk = resp.read(1 << 16)
                 if not chunk:
                     break
                 hasher.update(chunk)
                 out.write(chunk)
+    except astack_tls.TLSConfigError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise TLCInstallError(str(exc)) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         tmp_path.unlink(missing_ok=True)
+        if astack_tls.is_cert_verification_error(exc):
+            raise TLCInstallError(
+                astack_tls.format_tls_error(source_url, exc, settings_path=settings_path)
+            ) from exc
         raise TLCInstallError(f"failed to download TLC from {source_url}: {exc}") from exc
 
     ok, digest, reason = verify_jar(tmp_path, expected_sha256=sha_to_check)

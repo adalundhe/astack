@@ -1089,6 +1089,24 @@ class MultiHarnessEvalRunnerTest(unittest.TestCase):
                     self.assertIn('model_reasoning_effort = "high"', toml_raw)
             elif harness == "agy":
                 self.assertTrue((ws / ".agents/plugins/astack/plugin.json").is_file())
+                # Default harness/antigravity/hooks.json omits PreToolUse and hardcoded timeout: 10,
+                # while mount_harness_into_workspace injects PreToolUse into ephemeral sandboxed eval workspaces.
+                default_agy_hooks = json.loads((ROOT / "harness/antigravity/hooks.json").read_text(encoding="utf-8"))
+                self.assertNotIn("PreToolUse", default_agy_hooks["astack-go-mode"])
+                self.assertNotIn('"timeout": 10', (ROOT / "harness/antigravity/hooks.json").read_text(encoding="utf-8"))
+                mounted_agy_hooks = json.loads((ws / ".agents/plugins/astack/hooks.json").read_text(encoding="utf-8"))
+                pre_entries = mounted_agy_hooks["astack-go-mode"].get("PreToolUse")
+                self.assertIsInstance(pre_entries, list)
+                self.assertEqual(len(pre_entries), 1)
+                self.assertEqual(
+                    pre_entries[0]["matcher"],
+                    "run_command|read_file|view_file|write_file|edit_file|replace_file_content|multi_replace_file_content",
+                )
+                self.assertEqual(
+                    pre_entries[0]["hooks"],
+                    [{"type": "command", "command": "./bin/astack-go-hook --harness antigravity --event PreToolUse"}],
+                )
+                self.assertNotIn('"timeout": 10', (ws / ".agents/plugins/astack/hooks.json").read_text(encoding="utf-8"))
             elif harness == "cursor":
                 self.assertTrue((ws / ".cursor/skills/astack-go/SKILL.md").is_file())
             elif harness in ("devin", "pi"):

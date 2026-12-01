@@ -29,7 +29,7 @@ def now():
 def stamp(path, stamp_text):
     path = Path(path)
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except (FileNotFoundError, IsADirectoryError, UnicodeDecodeError):
         return False
     if not text.startswith(MARKER):
@@ -46,7 +46,7 @@ def stamp(path, stamp_text):
             changed = True
     if changed:
         temporary = path.with_name(f".{path.name}.astack-stamp")
-        temporary.write_text("".join(lines))
+        temporary.write_text("".join(lines), encoding="utf-8")
         os.chmod(temporary, path.stat().st_mode)
         os.replace(temporary, path)
     return changed
@@ -55,7 +55,7 @@ def stamp(path, stamp_text):
 def add(path, line):
     path = Path(path)
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except (FileNotFoundError, IsADirectoryError, UnicodeDecodeError) as why:
         print(f"astack-stamp: cannot read {path}: {why}", file=sys.stderr)
         return 1
@@ -66,21 +66,34 @@ def add(path, line):
     if not line:
         print("astack-stamp: nothing to add", file=sys.stderr)
         return 2
-    with open(path, "a") as handle:
+    with open(path, "a", encoding="utf-8") as handle:
         handle.write(("" if text.endswith("\n") else "\n") + f"{now()} {line}\n")
     return 0
 
 
 def paths_from_hook(event):
     """The files a hook event touched: an edited file's path, or LANES.md paths named in a shell command."""
-    tool_input = event.get("tool_input") or {}
-    cwd = Path(event.get("cwd") or os.getcwd())
+    tool_call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
+    tool_input = (
+        event.get("tool_input")
+        if isinstance(event.get("tool_input"), dict)
+        else (tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {})
+    )
+    raw_cwd = tool_input.get("Cwd") if isinstance(tool_input.get("Cwd"), str) and tool_input.get("Cwd").strip() else event.get("cwd")
+    if not (isinstance(raw_cwd, str) and raw_cwd.strip()):
+        ws_paths = event.get("workspacePaths") or event.get("workspace_roots")
+        if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) and ws_paths[0].strip():
+            raw_cwd = ws_paths[0].strip()
+        else:
+            raw_cwd = os.getcwd()
+    cwd = Path(raw_cwd)
     found = [
         event.get("file_path"),
         tool_input.get("file_path"),
         tool_input.get("path"),
         tool_input.get("Path"),
         tool_input.get("TargetFile"),
+        tool_input.get("AbsolutePath"),
     ]
     command = (
         tool_input.get("command")
@@ -88,6 +101,8 @@ def paths_from_hook(event):
         or event.get("command")
         or ""
     )
+    if not isinstance(command, str):
+        command = ""
     try:
         words = shlex.split(command)
     except ValueError:
@@ -95,7 +110,7 @@ def paths_from_hook(event):
     found += [word.lstrip("<>|&;") for word in words if "LANES.md" in word]
     paths = []
     for item in found:
-        if item:
+        if isinstance(item, str) and item:
             path = Path(os.path.expandvars(os.path.expanduser(item)))
             paths.append(path if path.is_absolute() else cwd / path)
     return paths

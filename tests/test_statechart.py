@@ -747,6 +747,70 @@ class StatechartUnitTest(unittest.TestCase):
         self.assertEqual(adata["auto_installed_jar"], str(auto_jar.resolve()))
         self.assertEqual(adata["states"], 2)
 
+    def test_tlc_installer_skips_tls_for_file_uri_and_formats_https_tls_errors(self):
+        import hashlib
+        import ssl
+        import urllib.error
+        import urllib.request
+        import zipfile
+        from unittest import mock
+
+        lib_dir = Path(__file__).resolve().parent.parent / "lib"
+        if str(lib_dir) not in sys.path:
+            sys.path.insert(0, str(lib_dir))
+        import astack_tls
+        from astack_statechart import TLCInstallError, install_tlc
+
+        jar_src = self.dir / "local_tla2tools.jar"
+        with zipfile.ZipFile(jar_src, "w") as zf:
+            zf.writestr("tlc2/TLC.class", b"\xca\xfe\xba\xbeFAKECLASS")
+        good_sha = hashlib.sha256(jar_src.read_bytes()).hexdigest()
+        dest_file = self.dir / "file_dest" / "tla2tools.jar"
+
+        # 1. file:// URL MUST NOT call astack_tls.build_ssl_context (even if ASTACK_CA_BUNDLE is broken)
+        with mock.patch.object(astack_tls, "build_ssl_context", side_effect=AssertionError("must not call TLS for file://")):
+            res = install_tlc(dest=dest_file, url=jar_src.as_uri(), expected_sha256=good_sha)
+            self.assertTrue(res["installed"])
+            self.assertTrue(dest_file.is_file())
+
+        # 2. https:// URL uses astack_tls.build_ssl_context and formats cert errors clearly
+        dest_https = self.dir / "https_dest" / "tla2tools.jar"
+        cert_err = ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+        cert_err.verify_code = 20
+        cert_err.verify_message = "unable to get local issuer certificate"
+
+        seen_contexts = []
+
+        def fake_urlopen(req, timeout=120.0, context=None):
+            seen_contexts.append(context)
+            raise urllib.error.URLError(cert_err)
+
+        no_settings = self.dir / "no-settings.json"
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(TLCInstallError) as cm:
+                install_tlc(
+                    dest=dest_https,
+                    url="https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar?tok=secret",
+                    settings_path=no_settings,
+                )
+        self.assertEqual(len(seen_contexts), 1)
+        self.assertIsNotNone(seen_contexts[0])
+        self.assertIn("ASTACK_EXTRA_CA_CERTS", str(cm.exception))
+        self.assertNotIn("tok=secret", str(cm.exception))
+        self.assertFalse(dest_https.exists())
+
+        # 3. CLI `install-tlc --settings <bad>` fails closed with exit 2
+        bad_settings = self.dir / "bad-settings.json"
+        bad_settings.write_text(json.dumps({"tls": {"verify": False}}), encoding="utf-8")
+        r_bad = run_sc(
+            "install-tlc",
+            "--dest", str(dest_https),
+            "--url", "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar",
+            "--settings", str(bad_settings),
+        )
+        self.assertEqual(r_bad.returncode, 2)
+        self.assertIn("verify", r_bad.stderr)
+
 
 @unittest.skipUnless(_has_real_tlc(), "TLC / tla2tools.jar with runnable Java not installed")
 class LiveTlcTest(unittest.TestCase):
@@ -915,13 +979,14 @@ class LiveTlcTest(unittest.TestCase):
             expected_hops = _independent_min_hops([0], edges, bad_state)
             mod = f"DiffFuzz{trial}"
             disjuncts = [f"(s = {u} /\\ s' = {v})" for u, v in edges]
+            disj_body = " \\/ ".join(disjuncts)
             tla = self.dir / f"{mod}.tla"
             tla.write_text(
                 f"---- MODULE {mod} ----\n"
                 "EXTENDS Naturals\n"
                 "VARIABLE s\n"
                 "Init == s = 0\n"
-                f"Next == {' \\/ '.join(disjuncts)}\n"
+                f"Next == {disj_body}\n"
                 f"NotBad == s # {bad_state}\n"
                 "====\n"
             )

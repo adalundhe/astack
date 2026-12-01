@@ -24,6 +24,7 @@ astack-tools vorpal configure-mcp --mode per-repo --repo <repo>       # single-r
 - **Harnesses wired by `configure-mcp`:** `claude`, `codex`, `cursor`/`cursor-agent`, `antigravity`/`agy`, `gemini`, `devin`, and `pi`.
 - **Default semantic tier (`semantic_tier: "learned"`):** corpus-trained static embeddings with zero model download. Use `lexical` when you want pure symbol and token matching.
 - **Optional neural encoder:** run `vorpal enable semantic-f16` (~274 MB) or `vorpal enable semantic-f32` (~547 MB) when conceptual search matters. Run `vorpal tune --queries <FILE>` to calibrate recall on large corpora.
+- **Corporate TLS / Zscaler:** if `install-vorpal` fails on TLS certs (exit `1`), check `astack-tools doctor --json` and set `ASTACK_EXTRA_CA_CERTS`, `ASTACK_CA_BUNDLE`, `ASTACK_TLS_STRICT=0`, or `~/.config/astack/settings.json` `"tls"`.
 
 ## Dual-mode decision tree and clean fallback
 

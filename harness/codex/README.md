@@ -131,6 +131,29 @@ Every bundled tool is stdlib-only Python and runs on macOS, Linux, and Windows.
 | `astack-status` & `astack-decisions` | Reads live worker/reviewer/researcher clocks and queries `decided:` / `person:` history from `LANES.md`. |
 | `astack-stamp` & `astack-go-mode` | Timestamps `LANES.md` entries and keeps Go mode sticky per session with prompt-matched `status: active` lesson recall (zero `Stop` hooks). |
 
+### Corporate TLS / Zscaler proxies
+
+All HTTPS CLI tools (`astack-tools`, `astack-watch-pr`, `astack-watch-tickets`, `astack-statechart`) verify TLS certificates with zero-config corporate proxy support and fail fast on certificate errors (exit `2` on watchers/statechart, exit `1` on `install-vorpal`) instead of burning retries, printing exact remediation:
+
+- **Zero-config trust (`use_system_trust_store`, default `true`):** uses `truststore` automatically when installed on Python 3.10+, falls back to curated Linux distro CA bundles on non-system Linux Pythons, honors standard CA env vars (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`), and propagates `UV_SYSTEM_CERTS=true` to `uv`.
+- **Append corporate roots (`ASTACK_EXTRA_CA_CERTS` / `tls.extra_ca_certs`):** string path or list of PEM paths **appended** on top of default roots—critical for Zscaler split-inspection so non-intercepted public hosts keep working (`ASTACK_EXTRA_CA_CERTS` + `settings.json` `tls.extra_ca_certs` + `NODE_EXTRA_CA_CERTS`).
+- **Replace base CA bundle (`ASTACK_CA_BUNDLE` / `tls.ca_bundle`):** PEM path that **replaces** the base root CA bundle. Precedence: `ASTACK_CA_BUNDLE` > `settings.json` `tls.ca_bundle` > `SSL_CERT_FILE` > `REQUESTS_CA_BUNDLE` > `CURL_CA_BUNDLE` > OS/distro store.
+- **Strict RFC 5280 toggle (`ASTACK_TLS_STRICT=0` / `tls.strict_x509`, default `true`):** controls Python 3.13+ `ssl.VERIFY_X509_STRICT`. Set `"strict_x509": false` (or `ASTACK_TLS_STRICT=0`) when a corporate proxy CA fails strict RFC 5280 checks; full chain, signature, expiry, and hostname verification stay enforced (there is no `--insecure` bypass).
+- **Offline diagnostics:** run `astack-tools doctor --json` to inspect the offline `"tls"` block (Python/OpenSSL versions, `VERIFY_X509_STRICT` status, `truststore` availability, active CA source/bundle, and config warnings).
+
+Optional `"tls"` block in `~/.config/astack/settings.json` (`$XDG_CONFIG_HOME/astack/settings.json`, or `--settings PATH`):
+
+```json
+{
+  "tls": {
+    "ca_bundle": "/path/to/full-ca-bundle.pem",
+    "extra_ca_certs": "/path/to/zscaler-root.pem",
+    "strict_x509": true,
+    "use_system_trust_store": true
+  }
+}
+```
+
 ---
 
 ## Skills

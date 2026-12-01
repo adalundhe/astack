@@ -44,7 +44,7 @@ Never write ad-hoc `sleep` loops or run duplicate watchers on one PR. Each watch
      2. Fix preexisting target-branch breakage in a separate PR (**leave-it-better**) rather than weakening tests or lints here.
      3. Run `diff-guard --base <ref>`, `astack-check-gates`, and vectored **review** before pushing. Audit any explanation comment via **leave-feedback**.
    - **Exit `7` (`stuck_24h`):** draft a short status reminder, audit via **leave-feedback** until `CLEAR`, post via `astack-watch-pr reply`, and log one line in `LANES.md`.
-   - **Exit `6` (`draft` / `held`), `1` (`closed`), `2` (input/auth/lock), or `8` (rate-limit/timeout):** report exact status, active holds, and any auto-merge warning. Never merge or tight-loop retry.
+   - **Exit `6` (`draft` / `held`), `1` (`closed`), `2` (input/auth/lock/TLS), or `8` (rate-limit/timeout):** report exact status, active holds, and any auto-merge warning. Never merge or tight-loop retry. On Zscaler or corporate TLS cert errors (exit `2`), check `astack-tools doctor --json` and set `ASTACK_EXTRA_CA_CERTS`, `ASTACK_CA_BUNDLE`, `ASTACK_TLS_STRICT=0`, or `~/.config/astack/settings.json` `"tls"`.
 4. **Preserve takeover credit.** When rebasing, squashing, or finishing someone else's PR, keep original `--author` or `Co-authored-by` trailers. Verify with `astack-watch-pr authorship-check --before <old_base>..<old_head> --after <new_base>..HEAD --json`.
 5. **Re-arm after every push or reply** until exit `0` (`merge_ready` or `merged`).
 6. **Hand off at wind-down.** Confirm `<program>/watch/<PR>.md` is current, report blockers, and stop.

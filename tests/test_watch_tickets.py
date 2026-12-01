@@ -534,6 +534,65 @@ class WatchTicketsTest(unittest.TestCase):
             else:
                 os.environ["LINEAR_API_KEY"] = old_key
 
+    def test_tls_cert_verification_fails_fast_zero_retries_and_settings_flag_on_auth_check_and_query(self):
+        import ssl as _ssl
+        from unittest import mock
+
+        # 1. --settings is accepted on auth-check, query, watch, and ingest
+        parser = WT.build_parser()
+        sp = self.dir / "custom-settings.json"
+        a_auth = parser.parse_args(["auth-check", "--tracker", "linear", "--settings", str(sp)])
+        self.assertEqual(a_auth.settings, str(sp))
+        a_query = parser.parse_args(["query", "--tracker", "linear", "--query", "assignee:me", "--settings", str(sp)])
+        self.assertEqual(a_query.settings, str(sp))
+
+        # 2. SSLCertVerificationError raises TrackerTLSError on very first attempt with 0 retries / 0 sleeps
+        attempts = 0
+        sleeps = []
+
+        def failing_opener(req, timeout):
+            nonlocal attempts
+            attempts += 1
+            err = _ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+            err.verify_code = 20
+            err.verify_message = "unable to get local issuer certificate"
+            raise urllib_error.URLError(err)
+
+        state_dir = self.dir / "tls-fail-fast"
+        with mock.patch.dict(os.environ, {"LINEAR_API_KEY": "lin_secret_tok"}, clear=False):
+            args_watch = parser.parse_args([
+                "watch", "--tracker", "linear", "--query", "assignee:me",
+                "--state-dir", str(state_dir), "--interval", "1", "--settings", str(sp),
+            ])
+            with self.assertRaises(WT.TrackerTLSError) as cm:
+                WT.cmd_watch(args_watch, opener=failing_opener, sleep_fn=lambda s: sleeps.append(s))
+            self.assertEqual(attempts, 1, "cmd_watch MUST fail fast on TLS error with 0 retries")
+            self.assertEqual(sleeps, [], "cmd_watch MUST NOT sleep on TLS error")
+            self.assertIn("ASTACK_EXTRA_CA_CERTS", str(cm.exception))
+            self.assertNotIn("lin_secret_tok", str(cm.exception))
+
+            # 3. Top-level main() exits 2 on auth-check TLS error with 0 retries
+            attempts = 0
+            def failing_urlopen(req, timeout=30.0, context=None):
+                return failing_opener(req, timeout)
+
+            err_buf = io.StringIO()
+            with mock.patch.object(WT_http.urllib_request, "urlopen", side_effect=failing_urlopen), \
+                    mock.patch.object(sys, "stderr", err_buf):
+                rc = WT.main(["auth-check", "--tracker", "linear", "--settings", str(sp)])
+            self.assertEqual(rc, WT.EXIT_BAD_INPUT)
+            self.assertEqual(attempts, 1)
+            self.assertIn("ASTACK_EXTRA_CA_CERTS", err_buf.getvalue())
+
+            # 4. Broken TLS settings.json fails closed with exit 2 on auth-check
+            bad_settings = self.dir / "bad-tls-settings.json"
+            bad_settings.write_text(json.dumps({"tls": {"unknown_key": True}}), encoding="utf-8")
+            err_buf2 = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_buf2):
+                rc_bad = WT.main(["auth-check", "--tracker", "linear", "--settings", str(bad_settings)])
+            self.assertEqual(rc_bad, WT.EXIT_BAD_INPUT)
+            self.assertIn("unknown_key", err_buf2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

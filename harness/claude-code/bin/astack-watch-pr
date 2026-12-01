@@ -55,6 +55,21 @@ from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 sys.dont_write_bytecode = True
+
+
+def _bootstrap_lib() -> None:
+    here = Path(__file__).resolve().parent
+    for candidate in (here.parent / "lib", here / "_astack_lib"):
+        if (candidate / "astack_tls.py").is_file():
+            path_str = str(candidate)
+            if path_str not in sys.path:
+                sys.path.insert(0, path_str)
+            return
+
+
+_bootstrap_lib()
+import astack_tls  # noqa: E402
+
 # Register this module under a canonical name even when executed as __main__, so sibling
 # forge scripts (astack-watch-github/gitlab/bitbucket) share identical exception and enum classes.
 sys.modules.setdefault("astack_watch_pr", sys.modules[__name__])
@@ -204,6 +219,10 @@ class BadInputError(WatcherError):
 
 class ForgeAuthError(WatcherError):
     """Authentication or authorization failure (non-retryable, exit 2)."""
+
+
+class ForgeTLSError(WatcherError):
+    """TLS certificate verification or TLS configuration failure (non-retryable, exit 2)."""
 
 
 class ForgeNotFoundError(WatcherError):
@@ -882,6 +901,7 @@ class GoodCitizenHTTPClient:
         timeout: float = 30.0,
         initial_etags: Optional[Dict[str, str]] = None,
         opener: Optional[Callable[[urllib_request.Request, float], Any]] = None,
+        settings_path: Optional[Path] = None,
     ) -> None:
         self.governor = governor
         self.default_headers = dict(default_headers or {})
@@ -890,6 +910,7 @@ class GoodCitizenHTTPClient:
         self._last_modified: Dict[str, str] = {}
         self._cache: Dict[str, bytes] = {}
         self._opener = opener
+        self.settings_path: Optional[Path] = Path(settings_path).expanduser() if settings_path else None
 
     def export_etags(self) -> Dict[str, str]:
         return dict(self._etags)
@@ -928,7 +949,11 @@ class GoodCitizenHTTPClient:
         now = time.time()
 
         try:
-            resp_obj = self._opener(req, self.timeout) if self._opener else urllib_request.urlopen(req, timeout=self.timeout)
+            if self._opener:
+                resp_obj = self._opener(req, self.timeout)
+            else:
+                ssl_ctx = astack_tls.build_ssl_context(settings_path=self.settings_path)
+                resp_obj = urllib_request.urlopen(req, timeout=self.timeout, context=ssl_ctx)
             with resp_obj as resp:
                 status = getattr(resp, "status", 200)
                 resp_headers = {k: v for k, v in resp.headers.items()}
@@ -971,6 +996,10 @@ class GoodCitizenHTTPClient:
                 f"HTTP {status} error on {url}: {sanitize_text(body_text, 200, single_line=True)}"
             )
         except (urllib_error.URLError, TimeoutError, OSError) as err:
+            if astack_tls.is_cert_verification_error(err):
+                raise ForgeTLSError(
+                    astack_tls.format_tls_error(url, err, settings_path=self.settings_path)
+                ) from err
             raise ForgeTransientError(f"network error on {url}: {err}")
 
         self.governor.observe_headers(resp_headers, now=now)
@@ -3538,7 +3567,7 @@ def execute_forge_cli(
             cwd=cwd,
             dry_run=bool(args.dry_run),
         )
-    except (BadInputError, ForgeAuthError, ForgeNotFoundError) as err:
+    except (BadInputError, ForgeAuthError, ForgeNotFoundError, ForgeTLSError, astack_tls.TLSConfigError) as err:
         print(f"{prog}: {err}", file=sys.stderr)
         return EXIT_BAD_INPUT
     except ForgeRateLimitError as err:
@@ -3682,7 +3711,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cwd=cwd,
             dry_run=bool(args.dry_run),
         )
-    except (BadInputError, ForgeAuthError, ForgeNotFoundError) as err:
+    except (BadInputError, ForgeAuthError, ForgeNotFoundError, ForgeTLSError, astack_tls.TLSConfigError) as err:
         print(f"astack-watch-pr: {err}", file=sys.stderr)
         return EXIT_BAD_INPUT
     except ForgeRateLimitError as err:

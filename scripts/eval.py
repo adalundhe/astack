@@ -389,6 +389,24 @@ def mount_harness_into_workspace(
         plugin_dst = workspace / ".agents" / "plugins" / "astack"
         plugin_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(pkg_dir, plugin_dst, dirs_exist_ok=True)
+        hooks_path = plugin_dst / "hooks.json"
+        if hooks_path.is_file():
+            hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+            if isinstance(hooks_data, dict):
+                go_hooks = hooks_data.setdefault("astack-go-mode", {})
+                if isinstance(go_hooks, dict):
+                    go_hooks["PreToolUse"] = [
+                        {
+                            "matcher": "run_command|read_file|view_file|write_file|edit_file|replace_file_content|multi_replace_file_content",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "./bin/astack-go-hook --harness antigravity --event PreToolUse",
+                                }
+                            ],
+                        }
+                    ]
+                    hooks_path.write_text(json.dumps(hooks_data, indent=2) + "\n", encoding="utf-8")
     elif harness == "cursor":
         cur_dir = workspace / ".cursor"
         shutil.copytree(pkg_dir / "skills", cur_dir / "skills", dirs_exist_ok=True)

@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+import astack_tls
 from astack_tickets.adapters import build_adapter, run_adapter_search
 from astack_tickets.brief import build_ticket_brief, dispatch_ticket_lead
 from astack_tickets.http_client import RateLimitGovernor
@@ -23,6 +24,7 @@ from astack_tickets.models import (
     TrackerKind,
     TrackerNotFoundError,
     TrackerRateLimitError,
+    TrackerTLSError,
     TrackerTransientError,
     atomic_write_text,
     safe_ticket_filename,
@@ -55,9 +57,14 @@ def format_tickets_table(items: Sequence[TicketItem]) -> str:
     return "\n".join(lines)
 
 
+def _resolve_settings_arg(args: argparse.Namespace) -> Optional[Path]:
+    raw = getattr(args, "settings", None)
+    return Path(raw).expanduser() if raw else None
+
+
 def cmd_auth_check(args: argparse.Namespace, opener: Optional[Callable[..., Any]] = None) -> int:
     gov = RateLimitGovernor()
-    adapter, _ = build_adapter(args, gov, opener=opener)
+    adapter, _ = build_adapter(args, gov, opener=opener, settings_path=_resolve_settings_arg(args))
     info = adapter.auth_check()
     if args.as_json:
         print(json.dumps(info, indent=2))
@@ -68,7 +75,7 @@ def cmd_auth_check(args: argparse.Namespace, opener: Optional[Callable[..., Any]
 
 def cmd_query(args: argparse.Namespace, opener: Optional[Callable[..., Any]] = None) -> int:
     gov = RateLimitGovernor()
-    adapter, _ = build_adapter(args, gov, opener=opener)
+    adapter, _ = build_adapter(args, gov, opener=opener, settings_path=_resolve_settings_arg(args))
     resolved_query, items = run_adapter_search(adapter, args)
     if args.as_json:
         print(json.dumps({
@@ -87,13 +94,13 @@ def cmd_query(args: argparse.Namespace, opener: Optional[Callable[..., Any]] = N
 
 def cmd_ingest(args: argparse.Namespace, opener: Optional[Callable[..., Any]] = None) -> int:
     gov = RateLimitGovernor()
-    adapter, _ = build_adapter(args, gov, opener=opener)
+    settings_path = _resolve_settings_arg(args)
+    adapter, _ = build_adapter(args, gov, opener=opener, settings_path=settings_path)
     if adapter.tracker == TrackerKind.GITHUB:
         ticket = adapter.fetch_ticket(args.ticket, repo=args.repo or "")
     else:
         ticket = adapter.fetch_ticket(args.ticket)
 
-    settings_path = Path(args.settings).expanduser() if args.settings else None
     autonomy = load_autonomy_from_settings(settings_path)
     merge_policy = resolve_merge_policy(autonomy, allow_merge_flag=bool(args.allow_merge))
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else None
@@ -208,8 +215,14 @@ def cmd_watch(
 
     with WatchLock(state_dir / "watch.lock"):
         state = DurableSprintState(state_dir)
-        adapter, client = build_adapter(args, gov, initial_etags=state.data.get("etags") or {}, opener=opener)
-        settings_path = Path(args.settings).expanduser() if args.settings else None
+        settings_path = _resolve_settings_arg(args)
+        adapter, client = build_adapter(
+            args,
+            gov,
+            initial_etags=state.data.get("etags") or {},
+            opener=opener,
+            settings_path=settings_path,
+        )
         autonomy = load_autonomy_from_settings(settings_path)
         merge_policy = resolve_merge_policy(autonomy, allow_merge_flag=bool(args.allow_merge))
 
@@ -367,6 +380,7 @@ def _add_tracker_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--base-url", default="", help="Jira base URL (https://org.atlassian.net) or custom Linear GraphQL URL")
     parser.add_argument("--jira-api-version", choices=("auto", "2", "3"), default="auto", help="Jira REST API version")
+    parser.add_argument("--settings", help="path to settings.json (default: ~/.config/astack/settings.json)")
 
 
 def _add_query_args(parser: argparse.ArgumentParser) -> None:
@@ -410,7 +424,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--dispatch", action="store_true", help="autonomously dispatch `astack-dispatch run --role lead` per matched ticket")
     p_w.add_argument("--dispatch-cmd", default="", help="custom dispatch command template ({brief_file}, {report_file}, {ticket_id}, ...)")
     p_w.add_argument("--allow-merge", action="store_true", help="explicitly permit PR merge for matched tickets on this sprint")
-    p_w.add_argument("--settings", help="path to settings.json (default: ~/.config/astack/settings.json)")
     p_w.add_argument("--cwd", help="working repository directory for dispatched lead runs")
     p_w.add_argument("--dry-run", action="store_true", help="with --dispatch, write briefs and print commands without executing")
 
@@ -421,7 +434,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--state-dir", help="optional sprint state dir to mark ticket claimed and save brief")
     p_in.add_argument("--out", help="write brief Markdown to this path")
     p_in.add_argument("--allow-merge", action="store_true", help="explicitly permit PR merge for this ticket")
-    p_in.add_argument("--settings", help="path to settings.json")
     p_in.add_argument("--json", action="store_true", dest="as_json")
 
     p_st = sub.add_parser("status", help="display durable sprint queue status")
@@ -455,7 +467,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return cmd_status(args)
         if args.command == "mark":
             return cmd_mark(args)
-    except (BadInputError, TrackerAuthError, TrackerNotFoundError) as err:
+    except (BadInputError, TrackerAuthError, TrackerNotFoundError, TrackerTLSError, astack_tls.TLSConfigError) as err:
         print(f"error: {err}", file=sys.stderr)
         return EXIT_BAD_INPUT
     except (TrackerRateLimitError, TrackerTransientError) as err:

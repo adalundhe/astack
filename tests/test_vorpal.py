@@ -191,6 +191,20 @@ class VorpalToolsTest(unittest.TestCase):
         }
         env.pop("CODEX_HOME", None)
         env.pop("ASTACK_VORPAL_API_URL", None)
+        for tls_key in (
+            "ASTACK_CA_BUNDLE",
+            "ASTACK_EXTRA_CA_CERTS",
+            "ASTACK_TLS_STRICT",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "UV_SYSTEM_CERTS",
+            "GIT_SSL_CAINFO",
+            "PIP_CERT",
+        ):
+            env.pop(tls_key, None)
         if extra_env:
             env.update(extra_env)
         return env
@@ -959,6 +973,64 @@ class VorpalToolsTest(unittest.TestCase):
         self.assertEqual(d_ovr["mode"], "projects")
         self.assertEqual(d_ovr["profile"], "analysis")
         self.assertEqual(d_ovr["args"], ["mcp", "--projects", "--profile", "analysis"])
+
+    def test_doctor_json_includes_offline_tls_diagnostics_and_respects_settings(self) -> None:
+        settings_path = self.dir / "tls-settings.json"
+        settings_path.write_text(json.dumps({"tls": {"strict_x509": False}}), encoding="utf-8")
+        res = self.run_tools(
+            "doctor",
+            "--venv", str(self.dir / "nonexistent-venv"),
+            "--settings", str(settings_path),
+            "--json",
+        )
+        # Missing venv core packages -> doctor exits 1 as usual (TLS never alters core_ready exit code)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertIn("tls", data)
+        tls = data["tls"]
+        for key in (
+            "python_version",
+            "openssl_version",
+            "default_verify_x509_strict",
+            "effective_verify_x509_strict",
+            "truststore_available",
+            "os_trust_store_supported",
+            "ca_source",
+            "ca_bundle",
+            "extra_ca_certs",
+            "strict_x509",
+            "use_system_trust_store",
+            "openssl_default_verify_paths",
+            "env_present",
+            "settings_path",
+            "config_error",
+            "warnings",
+        ):
+            self.assertIn(key, tls)
+        self.assertFalse(tls["strict_x509"])
+        self.assertIsNone(tls["config_error"])
+
+        # Human doctor output includes TLS summary section
+        res_human = self.run_tools(
+            "doctor",
+            "--venv", str(self.dir / "nonexistent-venv"),
+            "--settings", str(settings_path),
+        )
+        self.assertEqual(res_human.returncode, 1)
+        self.assertIn("TLS", res_human.stdout)
+        self.assertIn("strict x509: False", res_human.stdout)
+
+        # Invalid TLS settings on install-vorpal fails closed with exit 2
+        bad_settings = self.dir / "bad-tls.json"
+        bad_settings.write_text(json.dumps({"tls": {"insecure": True}}), encoding="utf-8")
+        res_bad = self.run_tools(
+            "install-vorpal",
+            "--check",
+            "--api-url", "https://api.github.com/repos/hyper-light/vorpal/releases/latest",
+            "--settings", str(bad_settings),
+        )
+        self.assertEqual(res_bad.returncode, 2)
+        self.assertIn("insecure", res_bad.stderr)
 
 
 if __name__ == "__main__":

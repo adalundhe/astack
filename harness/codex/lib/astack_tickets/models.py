@@ -84,6 +84,10 @@ class TrackerAuthError(TicketWatcherError):
     """Authentication or authorization failure (non-retryable, exit 2)."""
 
 
+class TrackerTLSError(TicketWatcherError):
+    """TLS certificate verification or TLS configuration failure (non-retryable, exit 2)."""
+
+
 class TrackerNotFoundError(TicketWatcherError):
     """Target ticket, project, or repo not found (exit 2)."""
 

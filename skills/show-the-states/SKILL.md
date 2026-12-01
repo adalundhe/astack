@@ -12,7 +12,7 @@ Diagram how a system moves between states so readers see triggers, guards, and r
 
 Use `astack-statechart` (for TLA+/TLC) instead of hand-editing raw traces. Never rename a checked graph by hand, because hand-edited charts drift from the model.
 
-- **Install TLC automatically:** `astack-statechart check` installs pinned SHA-256-verified `tla2tools.jar` into user space automatically when Java is present. Run `astack-statechart install-tlc` explicitly to pre-install or verify TLC.
+- **Install TLC automatically:** `astack-statechart check` installs pinned SHA-256-verified `tla2tools.jar` into user space automatically when Java is present. Run `astack-statechart install-tlc` explicitly to pre-install or verify TLC. On Zscaler or corporate TLS cert errors (exit `2`), check `astack-tools doctor --json` and set `ASTACK_EXTRA_CA_CERTS`, `ASTACK_CA_BUNDLE`, `ASTACK_TLS_STRICT=0`, or `~/.config/astack/settings.json` `"tls"`.
 - **Check a TLA+ model and compute a reader chart:**
   `astack-statechart check MODEL.tla [--cfg MODEL.cfg] --view VIEW.py [--mermaid out.mmd] [--json]`
   Maps TLC exit codes strictly (`0` clean, `1` for violation exits `10–14`, `2` for tool/spec/view errors). Model intentional end states with a self-looping end action (`Done == pc = "done" /\ UNCHANGED vars`) instead of blindly skipping deadlock checks.

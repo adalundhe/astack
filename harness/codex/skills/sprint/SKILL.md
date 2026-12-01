@@ -12,7 +12,7 @@ Only the Lead runs `sprint`. Never write ad-hoc `sleep` loops or duplicate watch
 ## 1. Confirm contract, auth, and merge authority (**analyze-environment**)
 
 1. **Restate the watch contract:** name the tracker (`github`, `jira`, or `linear`), repo or project scope, filter query, `--ignore-existing` choice, and target local repo(s).
-2. **Verify auth read-only:** run `astack-watch-tickets auth-check --tracker <tracker> --json` (see `--help` for `--host` and `--base-url`). If credentials fail, isolate only the human login or token step (**decisions-in-plain-words**). Never retry bad credentials or print secrets.
+2. **Verify auth read-only:** run `astack-watch-tickets auth-check --tracker <tracker> --json` (see `--help` for `--host` and `--base-url`). If credentials fail, isolate only the human login or token step (**decisions-in-plain-words**). Never retry bad credentials or print secrets. On Zscaler or corporate TLS cert errors (exit `2`), check `astack-tools doctor --json` and set `ASTACK_EXTRA_CA_CERTS`, `ASTACK_CA_BUNDLE`, `ASTACK_TLS_STRICT=0`, or `~/.config/astack/settings.json` `"tls"`.
 3. **Establish `merge_pr` authority upfront:** read `autonomy` in `~/.config/astack/settings.json`. Drive every ticket through **watch-pr** to `merge_ready`. Merge automatically **only** when `merge_pr` is in `autonomy.allow` (and not `autonomy.deny`) or the person passed `--allow-merge`. Otherwise stop at `merge_ready` and hand off plainly. Never enable forge auto-merge on gated PRs.
 
 ## 2. Craft and dry-run the query once

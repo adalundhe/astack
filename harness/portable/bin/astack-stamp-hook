@@ -25,27 +25,37 @@ else
   done
 fi
 
+_matched=0
+_saved_lc_all="${LC_ALL-__ASTACK_UNSET__}"
+LC_ALL=C
 case "$event" in
-  *LANES.md*)
-    py=""
-    if [ -n "${ASTACK_PYTHON:-}" ]; then
-      [ -x "$ASTACK_PYTHON" ] && py="$ASTACK_PYTHON"
-    else
-      for _cand in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-        case "$_cand" in
-          /*) [ -x "$_cand" ] && { py="$_cand"; break; } ;;
-          *)
-            if _found=$(command -v "$_cand" 2>/dev/null) && [ -n "$_found" ] && [ -x "$_found" ]; then
-              py="$_found"
-              break
-            fi
-            ;;
-        esac
-      done
-    fi
-    if [ -n "$py" ] && [ -r "$script_dir/astack-stamp" ]; then
-      printf '%s' "$event" | "$py" "$script_dir/astack-stamp" --hook >/dev/null 2>&1 || true
-    fi
-    ;;
+  *LANES.md*) _matched=1 ;;
 esac
+if [ "$_saved_lc_all" = "__ASTACK_UNSET__" ]; then
+  unset LC_ALL
+else
+  LC_ALL="$_saved_lc_all"
+fi
+
+if [ "$_matched" = "1" ]; then
+  py=""
+  if [ -n "${ASTACK_PYTHON:-}" ]; then
+    [ -x "$ASTACK_PYTHON" ] && py="$ASTACK_PYTHON"
+  else
+    for _cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3 /usr/bin/python3; do
+      case "$_cand" in
+        /*) [ -x "$_cand" ] && { py="$_cand"; break; } ;;
+        *)
+          if _found=$(command -v "$_cand" 2>/dev/null) && [ -n "$_found" ] && [ -x "$_found" ]; then
+            py="$_found"
+            break
+          fi
+          ;;
+      esac
+    done
+  fi
+  if [ -n "$py" ] && [ -r "$script_dir/astack-stamp" ]; then
+    printf '%s' "$event" | "$py" -S -E -B "$script_dir/astack-stamp" --hook >/dev/null 2>&1 || true
+  fi
+fi
 exit 0

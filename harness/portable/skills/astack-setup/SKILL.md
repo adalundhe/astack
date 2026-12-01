@@ -15,7 +15,7 @@ Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` li
 
 1. **Read current state (one command).**
    - Read `settings.json` if present. Defaults: `worker_minutes: 60`, `reviewer_minutes: 30`, `researcher_minutes: 30`, `wind_down_minutes: 5`, `check_in_minutes: 5`, session defaults for `roles`, empty `reviewer_pool`, `autonomy.mode: "supervised"`, and `automation.mode: "agentic-only"`. Note any retired `roles.reviewer` for conversion into `reviewer_pool` in Step 4.
-   - Locate `astack-tools` (`PATH`, `~/.local/bin/astack-tools`, `../../bin/astack-tools`, or installed plugin roots) and run `astack-tools doctor --json`. Note: `doctor --json` exits `1` when the optional Python stack isn't installed—still parse its JSON stdout for OS/arch, `~/.astack`, detected harnesses, Claude `Skill` permission, `PATH`, `uv`, Python `>=3.11`, and venv packages.
+   - Locate `astack-tools` (`PATH`, `~/.local/bin/astack-tools`, `../../bin/astack-tools`, or installed plugin roots) and run `astack-tools doctor --json`. Note: `doctor --json` exits `1` when the optional Python stack isn't installed—still parse its JSON stdout for OS/arch, `~/.astack`, detected harnesses, Claude `Skill` permission, `PATH`, `uv`, Python `>=3.11`, and venv packages. Check `doctor`'s offline `tls` block for warnings. Surface TLS setup only when warnings appear or the user mentions a corporate proxy.
    - If a skills-only loader omitted `bin/`, probe installed harnesses (`claude`, `codex`, `agy`, `antigravity`, `gemini`, `cursor-agent`, `agent`, `cursor`, `devin`, `pi`) and `uv` in one command. Offer to bootstrap `bin/astack-*` into `~/.local/bin` in Round 2.
 2. **Ask**, showing current values first (using your host's question tool or directly in your reply):
    Ask all choices up front in **two clean rounds** before writing files or installing packages. Never pick values on the person's behalf or assume a single vendor.
@@ -34,6 +34,7 @@ Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` li
         - **Semantic tier (when enabled):** default `learned` (corpus-trained static embeddings, 0 MB download) or `lexical`.
         - **Neural encoder (optional when enabled):** `none` (default), `semantic-f16` (~274 MB), or `semantic-f32` (~547 MB) via `vorpal enable`.
         - **MCP wiring (when enabled):** choose `--mode <projects|per-repo|cli-only>` (optional `--harness <name>`) via `astack-tools vorpal configure-mcp`. Multi-project `--projects` fails on startup with zero enrolled repos; pass `--enroll <path>` or run `vorpal mcp allow <path>`. Use `--mode per-repo --repo <path>` to pin one repo. Supports `claude`, `codex`, `cursor`/`cursor-agent`, `antigravity`/`agy`, `gemini`, `devin`, and `pi`.
+     8. **Corporate TLS / Zscaler (only on `doctor` `tls` warnings or user request):** skip on normal networks. Configure `extra_ca_certs`, `ca_bundle`, `strict_x509`, or `use_system_trust_store` only when behind an intercepting proxy.
 3. **Validate.** Require positive integers (`wind_down_minutes < min(worker_minutes, reviewer_minutes, researcher_minutes)`), non-empty `provider`/`model` strings on explicit entries, disjoint `autonomy.allow`/`deny`, and a valid automation choice. Re-ask only what is invalid.
 4. **Write `settings.json` and initialize `~/.astack`.**
    Create parent directories if needed and omit fields left on session default. Convert any retired `roles.reviewer` entry into `reviewer_pool` and remove `roles.reviewer`:
@@ -95,11 +96,19 @@ Configure role models, `reviewer_pool`, **autonomy**, role timers, CLI `PATH` li
        "mcp_profile": "full",
        "semantic_tier": "learned",
        "neural_encoder": "none"
+     },
+     "tls": {
+       "ca_bundle": "/path/to/full-ca-bundle.pem",
+       "extra_ca_certs": "/path/to/zscaler-root.pem",
+       "strict_x509": true,
+       "use_system_trust_store": true
      }
    }
    ```
 
    For the defaults: under `supervised`, set `"mode": "supervised"` and `"allow": []` (keeping `"deny"`). Under `agentic-only`, write `"automation": {"mode": "agentic-only"}` and omit `"profile"`/`"venv"`. When Vorpal is skipped, write `"vorpal": {"enabled": false}`.
+
+   Omit `"tls"` unless behind a corporate TLS proxy. `extra_ca_certs` (path or list; `ASTACK_EXTRA_CA_CERTS`) appends proxy roots without breaking public hosts. `ca_bundle` (`ASTACK_CA_BUNDLE`) replaces the base CA store. Set `"strict_x509": false` (or `ASTACK_TLS_STRICT=0`) if a proxy CA fails Python 3.13+ strict checks. Full chain, signature, expiry, and hostname checks stay enforced—there is no `--insecure` bypass. `use_system_trust_store` defaults to `true` and uses `truststore` automatically when installed on Python 3.10+.
 
    Initialize `~/.astack` (`$HOME/.astack` on macOS/Linux; `%USERPROFILE%\.astack` on Windows) with `<astack-tools> init-home`. If `astack-tools` is absent, create `$HOME/.astack` (`0700` on POSIX) or `%USERPROFILE%\.astack` directly—never store lessons inside a git repo.
 5. **Install the agents and verify reachability.** Run `astack-tools install-agents --harness all` (or `--harness antigravity` / `devin` / `pi` / `cursor` / `codex`) to install all four native agents (`astack-lead`, `astack-worker`, `astack-reviewer`, `astack-researcher`). Check every approved `reviewer_pool` model with `astack-dispatch check-pool` (passing `--host agy` / `cursor` / `devin` / `pi` as applicable). Native models dispatch via `agents/astack-reviewer.md`, and cross-harness models (`claude`, `codex`, `agy`, `cursor-agent`/`agent`, `devin`, `pi`, `gemini`, custom CLI) dispatch via `astack-dispatch`. Report any unreachable model instead of letting `review` substitute another.

@@ -1150,6 +1150,7 @@ def _render_with_optional_view(
 
 def cmd_install_tlc(args) -> int:
     dest = Path(args.dest).expanduser() if args.dest else None
+    settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
     try:
         info = install_tlc(
             dest=dest,
@@ -1157,6 +1158,7 @@ def cmd_install_tlc(args) -> int:
             expected_sha256=args.sha256,
             force=args.force,
             timeout=args.timeout,
+            settings_path=settings_path,
         )
     except TLCInstallError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1262,7 +1264,12 @@ def cmd_check(args) -> int:
                 )
                 return 2
             try:
-                info = install_tlc(url=args.tlc_url, expected_sha256=args.tlc_sha256)
+                settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
+                info = install_tlc(
+                    url=args.tlc_url,
+                    expected_sha256=args.tlc_sha256,
+                    settings_path=settings_path,
+                )
                 auto_installed_jar = info["jar"]
                 if not info["already_installed"]:
                     print(
@@ -1383,6 +1390,7 @@ def main(argv=None) -> int:
     p_check.add_argument("--no-install", action="store_true", help="do not auto-install tla2tools.jar when TLC is absent")
     p_check.add_argument("--tlc-url", help=f"override download URL when auto-installing TLC (default: v{DEFAULT_TLC_VERSION})")
     p_check.add_argument("--tlc-sha256", help="expected SHA-256 hex checksum when using --tlc-url")
+    p_check.add_argument("--settings", help="path to settings.json (default: ~/.config/astack/settings.json)")
     p_check.add_argument("--dump-dot", help="save TLC DOT dump to this path")
     p_check.add_argument("--mermaid", help="write Mermaid stateDiagram-v2 to this file")
     p_check.add_argument("--max-states", type=int, help="cap rendered states (always keeping initial and failure-path states)")
@@ -1406,6 +1414,7 @@ def main(argv=None) -> int:
     p_inst.add_argument("--sha256", help=f"expected SHA-256 hex digest (default pinned for v{DEFAULT_TLC_VERSION}: {DEFAULT_TLC_SHA256[:16]}...)")
     p_inst.add_argument("--force", action="store_true", help="re-download even if a verified jar already exists")
     p_inst.add_argument("--timeout", type=float, default=120.0, help="download timeout in seconds (default: 120)")
+    p_inst.add_argument("--settings", help="path to settings.json (default: ~/.config/astack/settings.json)")
     p_inst.add_argument("--json", action="store_true", dest="as_json")
 
     args = parser.parse_args(argv)

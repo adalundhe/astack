@@ -159,14 +159,15 @@ def _prune_stale(state_dir: Path) -> None:
         pass
 
 
-def save_session(state_dir: Path, session_id: str, data: Dict[str, Any]) -> None:
+def save_session(state_dir: Path, session_id: str, data: Dict[str, Any], *, prune: bool = True) -> None:
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         path = session_file(state_dir, session_id)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, path)
-        _prune_stale(state_dir)
+        if prune:
+            _prune_stale(state_dir)
     except OSError:
         # Fail open in restricted sandboxes so hooks never disrupt the host session
         pass
@@ -272,9 +273,15 @@ def check_host_home_leak(event: Dict[str, Any], *, host_home: Optional[Path] = N
         if isinstance(v, str) and v:
             texts.append(v)
 
+    compiled = [
+        (bad_prefix, expected_path, re.compile(re.escape(bad_prefix) + r"(?=$|[/\\:\s\"'`,;)\]}])"))
+        for bad_prefix, expected_path in forbidden
+    ]
+
     for text in texts:
-        for bad_prefix, expected_path in forbidden:
-            pattern = re.compile(re.escape(bad_prefix) + r"(?=$|[/\\:\s\"'`,;)\]}])")
+        for bad_prefix, expected_path, pattern in compiled:
+            if bad_prefix not in text:
+                continue
             if pattern.search(text):
                 # Never false-positive if active_astack itself happens to live inside bad_prefix
                 if expected_path.startswith(bad_prefix + "/") or expected_path == bad_prefix:
@@ -722,16 +729,37 @@ def handle_hook(
             )
         return format_output(harness, event_name, None)
 
+    prev_hash = str((record or {}).get("last_prompt_hash") or "")
+    prev_lessons_sig = str((record or {}).get("last_lessons_hash") or "")
+    prev_env_slug = str((record or {}).get("first_run_env_slug") or "")
+    prev_steps = (record or {}).get("last_step_count")
+    compacted = (
+        isinstance(step_count, int)
+        and isinstance(prev_steps, int)
+        and step_count < prev_steps
+    )
+    activating = bool(prompt and ACTIVATE_PROMPT_RE.match(prompt))
+
+    # Antigravity PreInvocation fires before every model call; short-circuit BEFORE scanning
+    # ~/.astack lessons or checking first-run project state whenever the prompt is unchanged.
+    if event_name == "PreInvocation":
+        if current_state == GoModeState.ACTIVE.value:
+            if not compacted and (not p_hash or p_hash == prev_hash):
+                if isinstance(step_count, int) and step_count != prev_steps and record is not None:
+                    record["last_step_count"] = step_count
+                    record["updated_at"] = now
+                    save_session(state_dir, session_id, record, prune=False)
+                return format_output(harness, event_name, None)
+        elif not activating and (not p_hash or p_hash == prev_hash):
+            return format_output(harness, event_name, None)
+
     ws_dir = extract_workspace_dir(event)
     slug, matched_lessons = discover_active_lessons(ws_dir, query=prompt) if prompt else ("", [])
     lessons_block = format_lessons_block(slug, matched_lessons)
     lessons_sig = _prompt_hash(lessons_block) if lessons_block else ""
-    env_slug, first_run_notice = detect_first_run_project(ws_dir, skills_dir)
-    prev_hash = str((record or {}).get("last_prompt_hash") or "")
-    prev_lessons_sig = str((record or {}).get("last_lessons_hash") or "")
-    prev_env_slug = str((record or {}).get("first_run_env_slug") or "")
 
-    if prompt and ACTIVATE_PROMPT_RE.match(prompt):
+    if activating:
+        env_slug, first_run_notice = detect_first_run_project(ws_dir, skills_dir)
         already_seen_prompt = event_name == "PreInvocation" and bool(p_hash and p_hash == prev_hash)
         include_lessons = lessons_block if (lessons_block and not already_seen_prompt) else ""
         include_first_run = first_run_notice if (first_run_notice and not already_seen_prompt and env_slug != prev_env_slug) else ""
@@ -755,8 +783,6 @@ def handle_hook(
     explicit_bap = bool(prompt and BAP_EXPLICIT_RE.match(prompt))
     if current_state != GoModeState.ACTIVE.value:
         if explicit_bap or lessons_block:
-            if event_name == "PreInvocation" and p_hash and p_hash == prev_hash:
-                return format_output(harness, event_name, None)
             parts: List[str] = []
             if explicit_bap:
                 parts.append(build_bap_notice(skills_dir))
@@ -773,25 +799,27 @@ def handle_hook(
                 "last_lessons_hash": lessons_sig or prev_lessons_sig,
             })
             return format_output(harness, event_name, "\n\n".join(parts))
+        if event_name == "PreInvocation" and p_hash:
+            save_session(
+                state_dir,
+                session_id,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "state": GoModeState.INACTIVE.value,
+                    "session_id": session_id,
+                    "harness": harness,
+                    "updated_at": now,
+                    "last_prompt_hash": p_hash,
+                    "last_step_count": step_count,
+                    "last_lessons_hash": prev_lessons_sig,
+                },
+                prune=(record is None),
+            )
         return format_output(harness, event_name, None)
 
-    # Active Go mode on a follow-up prompt (or Antigravity PreInvocation)
-    prev_steps = (record or {}).get("last_step_count")
-    compacted = (
-        isinstance(step_count, int)
-        and isinstance(prev_steps, int)
-        and step_count < prev_steps
-    )
+    # Active Go mode on a follow-up prompt (or Antigravity PreInvocation on new prompt / compaction)
+    env_slug, first_run_notice = detect_first_run_project(ws_dir, skills_dir)
     bap_triggered = explicit_bap or bool(prompt and BAP_REPEAT_REMINDER_RE.search(prompt))
-
-    if event_name == "PreInvocation":
-        # Antigravity PreInvocation fires before every model call; inject ONLY once per new user prompt or compaction!
-        if not compacted and (not p_hash or p_hash == prev_hash):
-            if isinstance(step_count, int) and step_count != prev_steps and record is not None:
-                record["last_step_count"] = step_count
-                record["updated_at"] = now
-                save_session(state_dir, session_id, record)
-            return format_output(harness, event_name, None)
 
     include_lessons = lessons_block if (lessons_block and (compacted or lessons_sig != prev_lessons_sig)) else ""
     include_first_run = first_run_notice if (first_run_notice and (compacted or env_slug != prev_env_slug)) else ""
@@ -830,7 +858,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="claude-code",
         help="Target host harness schema for hook output",
     )
-    parser.add_argument("--event", default="", help="Hook event name (UserPromptSubmit, SessionStart, PostToolUse, PreInvocation, beforeSubmitPrompt, sessionStart)")
+    parser.add_argument(
+        "--event",
+        default="",
+        help="Hook event name (PreToolUse, PostToolUse, UserPromptSubmit, SessionStart, PreInvocation, beforeShellExecution, beforeReadFile, beforeSubmitPrompt, sessionStart)",
+    )
     parser.add_argument("--state-dir", type=Path, default=None, help="Override session state directory")
 
     sub = parser.add_subparsers(dest="command")

@@ -136,10 +136,12 @@ class GitLabAdapter(core.ForgeAdapter):
         token: Optional[str] = None,
         token_env: Optional[str] = None,
         initial_etags: Optional[Dict[str, str]] = None,
+        settings_path: Optional[Path] = None,
     ) -> None:
         self.governor = governor
         self._explicit_token = token
         self._token_env = token_env
+        self.settings_path: Optional[Path] = Path(settings_path).expanduser() if settings_path else None
         self._clients: Dict[str, Any] = {}
         self._initial_etags = dict(initial_etags or {})
         self._viewer_cache: Dict[str, str] = {}
@@ -165,6 +167,7 @@ class GitLabAdapter(core.ForgeAdapter):
                 self.governor,
                 default_headers=headers,
                 initial_etags=self._initial_etags,
+                settings_path=self.settings_path,
             )
         return self._clients[target.host]
 
@@ -630,7 +633,11 @@ class GitLabAdapter(core.ForgeAdapter):
 
 
 def make_adapter(args: argparse.Namespace, governor: Any) -> GitLabAdapter:
-    return GitLabAdapter(governor, token_env=getattr(args, "token_env", None))
+    return GitLabAdapter(
+        governor,
+        token_env=getattr(args, "token_env", None),
+        settings_path=getattr(args, "settings", None),
+    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

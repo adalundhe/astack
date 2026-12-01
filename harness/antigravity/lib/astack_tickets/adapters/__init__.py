@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib import request as urllib_request
 
@@ -18,8 +19,16 @@ def build_adapter(
     governor: RateLimitGovernor,
     initial_etags: Optional[Dict[str, str]] = None,
     opener: Optional[Callable[[urllib_request.Request, float], Any]] = None,
+    settings_path: Optional[Path] = None,
 ) -> Tuple[Any, GoodCitizenHTTPClient]:
-    client = GoodCitizenHTTPClient(governor, initial_etags=initial_etags, opener=opener)
+    raw_settings = settings_path if settings_path is not None else getattr(args, "settings", None)
+    resolved_settings = Path(raw_settings).expanduser() if raw_settings else None
+    client = GoodCitizenHTTPClient(
+        governor,
+        initial_etags=initial_etags,
+        opener=opener,
+        settings_path=resolved_settings,
+    )
     tracker = TrackerKind(args.tracker)
     if tracker == TrackerKind.GITHUB:
         return GitHubIssuesAdapter(

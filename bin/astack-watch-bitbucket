@@ -101,10 +101,12 @@ class BitbucketAdapter(core.ForgeAdapter):
         token_env: Optional[str] = None,
         api_style: str = "auto",
         initial_etags: Optional[Dict[str, str]] = None,
+        settings_path: Optional[Path] = None,
     ) -> None:
         self.governor = governor
         self._token_env = token_env
         self._api_style_override = api_style
+        self.settings_path: Optional[Path] = Path(settings_path).expanduser() if settings_path else None
         self._clients: Dict[str, Any] = {}
         self._initial_etags = dict(initial_etags or {})
         self._viewer_cache: Dict[str, str] = {}
@@ -124,6 +126,7 @@ class BitbucketAdapter(core.ForgeAdapter):
                 self.governor,
                 default_headers=headers,
                 initial_etags=self._initial_etags,
+                settings_path=self.settings_path,
             )
         return self._clients[target.host]
 
@@ -911,6 +914,7 @@ def make_adapter(args: argparse.Namespace, governor: Any) -> BitbucketAdapter:
         governor,
         token_env=getattr(args, "token_env", None),
         api_style=getattr(args, "api_style", "auto"),
+        settings_path=getattr(args, "settings", None),
     )
 
 

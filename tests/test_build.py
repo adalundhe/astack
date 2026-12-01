@@ -98,6 +98,17 @@ class BuildTest(unittest.TestCase):
             (ROOT / "packaging/antigravity/hooks.json").read_text(),
             "root hooks.json must stay synced with packaging/antigravity/hooks.json",
         )
+        agy_hooks_raw = (ROOT / "packaging/antigravity/hooks.json").read_text()
+        agy_hooks_cfg = json.loads(agy_hooks_raw)
+        self.assertNotIn("PreToolUse", agy_hooks_cfg.get("astack-go-mode", {}), "packaging/antigravity/hooks.json must not register PreToolUse globally")
+        self.assertNotIn('"timeout": 10', agy_hooks_raw, "packaging/antigravity/hooks.json must not hardcode timeout: 10")
+        for group_name, events in agy_hooks_cfg.items():
+            for ev_name, entries in events.items():
+                self.assertNotEqual(ev_name, "PreToolUse", f"{group_name} must not register PreToolUse")
+                for entry in entries:
+                    self.assertNotEqual(entry.get("timeout"), 10, f"{group_name}/{ev_name} hardcodes timeout: 10")
+                    for h in entry.get("hooks", []):
+                        self.assertNotEqual(h.get("timeout"), 10, f"{group_name}/{ev_name} hook hardcodes timeout: 10")
 
     @unittest.skipUnless(shutil.which("agy"), "agy CLI not installed")
     def test_antigravity_validates_strict_and_installs_from_repo_root_and_harness(self):
@@ -437,9 +448,17 @@ class BuildTest(unittest.TestCase):
                 "astack_tickets/adapters/github.py",
                 "astack_tickets/adapters/jira.py",
                 "astack_tickets/adapters/linear.py",
+                "astack_tls.py",
             ):
                 self.assertTrue((HARNESS / tool / "lib" / mod).is_file(), f"{tool}/lib/{mod} missing")
-            for thin_cli in ("astack-review-ledger", "astack-clamber-ledger", "astack-watch-tickets", "astack-statechart"):
+            for thin_cli in (
+                "astack-review-ledger",
+                "astack-clamber-ledger",
+                "astack-watch-tickets",
+                "astack-statechart",
+                "astack-tools",
+                "astack-watch-pr",
+            ):
                 help_res = subprocess.run(
                     [sys.executable, "-B", str(HARNESS / tool / "bin" / thin_cli), "--help"],
                     capture_output=True, text=True,

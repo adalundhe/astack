@@ -444,11 +444,13 @@ class GitHubAdapter(core.ForgeAdapter):
         token_env: Optional[str] = None,
         use_gh_cli: bool = False,
         initial_etags: Optional[Dict[str, str]] = None,
+        settings_path: Optional[Path] = None,
     ) -> None:
         self.governor = governor
         self._explicit_token = token
         self._token_env = token_env
         self._use_gh_cli = use_gh_cli
+        self.settings_path: Optional[Path] = Path(settings_path).expanduser() if settings_path else None
         self._clients: Dict[str, Any] = {}
         self._initial_etags = dict(initial_etags or {})
         self._required_checks_cache: Dict[Tuple[str, str], Tuple[str, ...]] = {}
@@ -476,6 +478,7 @@ class GitHubAdapter(core.ForgeAdapter):
                 self.governor,
                 default_headers=headers,
                 initial_etags=self._initial_etags,
+                settings_path=self.settings_path,
             )
         return self._clients[target.host]
 
@@ -548,9 +551,19 @@ class GitHubAdapter(core.ForgeAdapter):
         for key, val in variables.items():
             flag = "-F" if isinstance(val, int) else "-f"
             cmd.extend([flag, f"{key}={val}"])
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        env = core.astack_tls.subprocess_tls_env(os.environ, settings_path=self.settings_path, tool="gh")
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if proc.returncode != 0:
             stderr = proc.stderr.strip()
+            if re.search(
+                r"x509:|certificate signed by unknown authority|certificate verify failed|tls:\s*failed to verify certificate",
+                stderr,
+                re.IGNORECASE,
+            ):
+                raise core.ForgeTLSError(
+                    f"{stderr} (corporate TLS/Zscaler hint: configure ASTACK_CA_BUNDLE or "
+                    "~/.config/astack/settings.json tls.ca_bundle and run 'astack-tools doctor --json')"
+                )
             if re.search(r"rate\s*limit|HTTP 429", stderr, re.IGNORECASE):
                 raise core.ForgeRateLimitError(stderr, retry_after=60.0, resource="graphql")
             if re.search(r"HTTP 401|HTTP 403|not logged", stderr, re.IGNORECASE):
@@ -1211,6 +1224,7 @@ class GitHubAdapter(core.ForgeAdapter):
 
     def list_open_prs(self, target: Any) -> List[Any]:
         if self._use_gh_cli:
+            env = core.astack_tls.subprocess_tls_env(os.environ, settings_path=self.settings_path, tool="gh")
             proc = subprocess.run(
                 [
                     "gh", "pr", "list", "--repo", target.repo, "--state", "open", "--limit", "100",
@@ -1218,9 +1232,20 @@ class GitHubAdapter(core.ForgeAdapter):
                 ],
                 capture_output=True,
                 text=True,
+                env=env,
             )
             if proc.returncode != 0:
-                raise core.ForgeTransientError(proc.stderr.strip() or "gh pr list failed")
+                stderr = proc.stderr.strip()
+                if re.search(
+                    r"x509:|certificate signed by unknown authority|certificate verify failed|tls:\s*failed to verify certificate",
+                    stderr,
+                    re.IGNORECASE,
+                ):
+                    raise core.ForgeTLSError(
+                        f"{stderr} (corporate TLS/Zscaler hint: configure ASTACK_CA_BUNDLE or "
+                        "~/.config/astack/settings.json tls.ca_bundle and run 'astack-tools doctor --json')"
+                    )
+                raise core.ForgeTransientError(stderr or "gh pr list failed")
             rows = json.loads(proc.stdout) or []
             return [
                 core.OpenPRNode(
@@ -1332,6 +1357,7 @@ def make_adapter(args: argparse.Namespace, governor: Any) -> GitHubAdapter:
         governor,
         token_env=getattr(args, "token_env", None),
         use_gh_cli=bool(getattr(args, "use_gh_cli", False)),
+        settings_path=getattr(args, "settings", None),
     )
 
 

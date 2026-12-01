@@ -102,11 +102,36 @@ class StampTest(Scratch):
         self.assertEqual(run("astack-stamp", "--hook", stdin=json.dumps(event)).returncode, 0)
         self.assertRegex(path.read_text().splitlines()[-1], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z ended a: MERGED abc$")
 
-        # Antigravity PostToolUse payload (Path / CommandLine keys)
+        # Antigravity PostToolUse payload (tool_input and toolCall.args schemas)
         path2 = self.log("ended b: MERGED def\n")
         agy_event = {"tool_name": "write_file", "tool_input": {"Path": str(path2)}, "cwd": str(self.dir)}
         self.assertEqual(run("astack-stamp", "--hook", stdin=json.dumps(agy_event)).returncode, 0)
         self.assertRegex(path2.read_text().splitlines()[-1], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z ended b: MERGED def$")
+
+        for key, tool_name, line in (
+            ("Path", "write_file", "ended c: MERGED ghi"),
+            ("TargetFile", "replace_file_content", "ended d: MERGED jkl"),
+            ("AbsolutePath", "edit_file", "ended e: MERGED mno"),
+        ):
+            p = self.log(f"{line}\n")
+            ev = {"conversationId": "agy-1", "toolCall": {"name": tool_name, "args": {key: str(p)}}}
+            self.assertEqual(run("astack-stamp", "--hook", stdin=json.dumps(ev)).returncode, 0)
+            self.assertRegex(p.read_text().splitlines()[-1], rf"^\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}Z {re.escape(line)}$")
+
+        # Antigravity toolCall.args via astack-stamp-hook (TargetFile + CommandLine + UTF-8 content)
+        p_hook = self.log("finding agy: em-dash — preserved\n")
+        ev_hook = {"conversationId": "agy-2", "toolCall": {"name": "replace_file_content", "args": {"TargetFile": str(p_hook)}}}
+        self.assertEqual(run("astack-stamp-hook", stdin=json.dumps(ev_hook)).returncode, 0)
+        self.assertRegex(p_hook.read_text().splitlines()[-1], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z finding agy: em-dash — preserved$")
+
+        p_cmd = self.log("closed agy: done\n")
+        ev_cmd = {
+            "conversationId": "agy-3",
+            "workspacePaths": [str(self.dir)],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "echo 'closed agy: done' >> LANES.md"}},
+        }
+        self.assertEqual(run("astack-stamp-hook", stdin=json.dumps(ev_cmd)).returncode, 0)
+        self.assertRegex(p_cmd.read_text().splitlines()[-1], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z closed agy: done$")
 
     def test_hook_stamps_a_lane_log_appended_from_the_shell(self):
         path = self.log("closed x: done\n")
@@ -787,50 +812,50 @@ class ToolsTest(Scratch):
         self.assertEqual(p3.returncode, 0, p3.stderr)
         lesson3 = Path(p3.stdout.strip())
 
-        lesson1.write_text(
-            "---\n"
-            "lesson: tls-handshake-timeout\n"
-            "project: api-gateway\n"
-            "related_projects: [edge-iac, auth-service]\n"
-            "keywords: [tls, timeout, mtls]\n"
-            "status: active\n"
-            "created: 2026-11-25T10:00Z\n"
-            "updated: 2026-11-25T12:00Z\n"
-            "---\n\n"
-            "# TLS Handshake Timeout Under Burst Load\n",
-            encoding="utf-8",
-            newline="\n",
+        lesson1.write_bytes(
+            (
+                "---\n"
+                "lesson: tls-handshake-timeout\n"
+                "project: api-gateway\n"
+                "related_projects: [edge-iac, auth-service]\n"
+                "keywords: [tls, timeout, mtls]\n"
+                "status: active\n"
+                "created: 2026-11-25T10:00Z\n"
+                "updated: 2026-11-25T12:00Z\n"
+                "---\n\n"
+                "# TLS Handshake Timeout Under Burst Load\n"
+            ).encode("utf-8")
         )
-        lesson2.write_text(
-            "---\n"
-            "lesson: waf-rule-order\n"
-            "project: edge-iac\n"
-            "related_projects:\n"
-            "  - api-gateway\n"
-            "keywords:\n"
-            "  - waf\n"
-            "  - terraform\n"
-            "status: active\n"
-            "created: 2026-11-24T08:00Z\n"
-            "updated: 2026-11-24T09:00Z\n"
-            "---\n\n"
-            "# WAF Rule Priority Must Preceding Rate Limits\n",
-            encoding="utf-8",
-            newline="\n",
+        lesson2.write_bytes(
+            (
+                "---\n"
+                "lesson: waf-rule-order\n"
+                "project: edge-iac\n"
+                "related_projects:\n"
+                "  - api-gateway\n"
+                "keywords:\n"
+                "  - waf\n"
+                "  - terraform\n"
+                "status: active\n"
+                "created: 2026-11-24T08:00Z\n"
+                "updated: 2026-11-24T09:00Z\n"
+                "---\n\n"
+                "# WAF Rule Priority Must Preceding Rate Limits\n"
+            ).encode("utf-8")
         )
-        lesson3.write_text(
-            "---\n"
-            "lesson: old-retry-loop\n"
-            "project: api-gateway\n"
-            "related_projects: []\n"
-            "keywords: [retry]\n"
-            "status: superseded\n"
-            "created: 2026-11-01T08:00Z\n"
-            "updated: 2026-11-20T09:00Z\n"
-            "---\n\n"
-            "# Retired Retry Loop\n",
-            encoding="utf-8",
-            newline="\n",
+        lesson3.write_bytes(
+            (
+                "---\n"
+                "lesson: old-retry-loop\n"
+                "project: api-gateway\n"
+                "related_projects: []\n"
+                "keywords: [retry]\n"
+                "status: superseded\n"
+                "created: 2026-11-01T08:00Z\n"
+                "updated: 2026-11-20T09:00Z\n"
+                "---\n\n"
+                "# Retired Retry Loop\n"
+            ).encode("utf-8")
         )
 
         # lessons list parses frontmatter, supports --related for cross-repo discovery, --keyword, and --status
@@ -2183,6 +2208,186 @@ class GoModeHookTest(Scratch):
         )
         self.assertEqual(agy_eq_py.returncode, 0, agy_eq_py.stderr)
         self.assertEqual(json.loads(agy_eq_py.stdout), {"decision": "allow"})
+
+        # 7) Unsandboxed PreToolUse (unset ASTACK_HOME OR ASTACK_HOME=$HOME/.astack) short-circuits in pure shell
+        #    WITHOUT invoking Python, even when payload / lastUserInput mentions `.astack` and ASTACK_PYTHON is broken!
+        real_user = pwd.getpwuid(os.getuid()).pw_name
+        py_canary = self.dir / "py-canary-marker"
+        canary_py = self.dir / "canary-python"
+        canary_py.write_text(f"#!/bin/sh\necho ran > '{py_canary}'\nexit 1\n", encoding="utf-8")
+        canary_py.chmod(0o755)
+        for ast_home_val in (None, str(real_host_home / ".astack"), f"{real_host_home}/.astack/"):
+            for fake_py in ("/nonexistent/astack-python3", str(canary_py)):
+                unsb_env = {k: v for k, v in os.environ.items() if k != "ASTACK_HOME"}
+                unsb_env["HOME"] = str(real_host_home)
+                unsb_env["USER"] = real_user
+                unsb_env["ASTACK_PYTHON"] = fake_py
+                if ast_home_val is not None:
+                    unsb_env["ASTACK_HOME"] = ast_home_val
+                for h_name, ev_name, payload, expected in (
+                    (
+                        "antigravity",
+                        "PreToolUse",
+                        {
+                            "conversationId": "c-unsb",
+                            "lastUserInput": f"Check {real_host_home}/.astack/demo/lessons",
+                            "toolCall": {"name": "read_file", "args": {"Path": f"{real_host_home}/.astack/demo/a.md"}},
+                        },
+                        {"decision": "allow"},
+                    ),
+                    (
+                        "claude-code",
+                        "PreToolUse",
+                        {"tool_name": "Read", "tool_input": {"file_path": f"{real_host_home}/.astack/demo/a.md"}},
+                        "",
+                    ),
+                    (
+                        "codex",
+                        "PreToolUse",
+                        {"tool_name": "Read", "tool_input": {"file_path": f"{real_host_home}/.astack/demo/a.md"}},
+                        "",
+                    ),
+                    (
+                        "cursor",
+                        "beforeShellExecution",
+                        {"command": f"ls {real_host_home}/.astack"},
+                        {"permission": "allow"},
+                    ),
+                    (
+                        "cursor",
+                        "beforeReadFile",
+                        {"file_path": f"{real_host_home}/.astack/a.md"},
+                        {"permission": "allow"},
+                    ),
+                ):
+                    r_fast = subprocess.run(
+                        [str(BIN / "astack-go-hook"), "--harness", h_name, "--event", ev_name],
+                        input=json.dumps(payload),
+                        capture_output=True, text=True, env=unsb_env,
+                    )
+                    self.assertEqual(r_fast.returncode, 0, f"{h_name}/{ev_name}: {r_fast.stderr}")
+                    if expected == "":
+                        self.assertEqual(r_fast.stdout.strip(), "")
+                    else:
+                        self.assertEqual(json.loads(r_fast.stdout), expected)
+        self.assertFalse(py_canary.exists(), "unsandboxed PreToolUse must NEVER fork Python")
+
+        # 8) Sandboxing ONLY ASTACK_HOME (with normal HOME) OR ONLY HOME (with unset ASTACK_HOME) STILL enforces deny!
+        only_astack_env = {k: v for k, v in os.environ.items() if k != "ASTACK_HOME"}
+        only_astack_env["HOME"] = str(real_host_home)
+        only_astack_env["USER"] = real_user
+        only_astack_env["ASTACK_HOME"] = str(sandbox_astack)
+        r_sb_ast = subprocess.run(
+            [str(BIN / "astack-go-hook"), "--harness", "antigravity", "--event", "PreToolUse"],
+            input=json.dumps({"conversationId": "c-sb1", "toolCall": {"name": "run_command", "args": {"CommandLine": leak_cmd}}}),
+            capture_output=True, text=True, env=only_astack_env,
+        )
+        self.assertEqual(r_sb_ast.returncode, 0, r_sb_ast.stderr)
+        self.assertEqual(json.loads(r_sb_ast.stdout).get("decision"), "deny")
+
+        only_home_env = {k: v for k, v in os.environ.items() if k != "ASTACK_HOME"}
+        only_home_env["HOME"] = str(sandbox_home)
+        only_home_env["USER"] = real_user
+        r_sb_home = subprocess.run(
+            [str(BIN / "astack-go-hook"), "--harness", "claude-code", "--event", "PreToolUse"],
+            input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": f"{real_host_home}/.cache/astack/state.json"}}),
+            capture_output=True, text=True, env=only_home_env,
+        )
+        self.assertEqual(r_sb_home.returncode, 0, r_sb_home.stderr)
+        self.assertEqual(json.loads(r_sb_home.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_preinvocation_same_prompt_fast_path_skips_lesson_scan_first_run_and_prune(self):
+        """Antigravity PreInvocation same-prompt steps must NOT scan ~/.astack lessons, check first-run, or prune sessions."""
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("astack_go_mode_test_mod", str(BIN / "astack-go-mode"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        prev_dont_write = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = prev_dont_write
+
+        state_dir = self.dir / "go-state"
+        ws = self.dir / "demo-repo"
+        ws.mkdir()
+
+        calls = {"lessons": 0, "first_run": 0, "prune": 0}
+        orig_lessons = mod.discover_active_lessons
+        orig_first_run = mod.detect_first_run_project
+        orig_prune = mod._prune_stale
+
+        def spy_lessons(*args, **kwargs):
+            calls["lessons"] += 1
+            return orig_lessons(*args, **kwargs)
+
+        def spy_first_run(*args, **kwargs):
+            calls["first_run"] += 1
+            return orig_first_run(*args, **kwargs)
+
+        def spy_prune(*args, **kwargs):
+            calls["prune"] += 1
+            return orig_prune(*args, **kwargs)
+
+        mod.discover_active_lessons = spy_lessons
+        mod.detect_first_run_project = spy_first_run
+        mod._prune_stale = spy_prune
+
+        # 1) Activate Go mode on step 2 -> step 10 (same prompt) must NOT call lessons, first_run, or prune!
+        mod.handle_hook(
+            {"conversationId": "ag-fast-1", "lastUserInput": "/astack-go fix parser", "initialNumSteps": 2, "workspacePaths": [str(ws)]},
+            harness="antigravity", event_name="PreInvocation", state_dir=state_dir, skills_dir=SKILLS,
+        )
+        calls["lessons"] = calls["first_run"] = calls["prune"] = 0
+        out_same_act = mod.handle_hook(
+            {"conversationId": "ag-fast-1", "lastUserInput": "/astack-go fix parser", "initialNumSteps": 10, "workspacePaths": [str(ws)]},
+            harness="antigravity", event_name="PreInvocation", state_dir=state_dir, skills_dir=SKILLS,
+        )
+        self.assertEqual(out_same_act, {})
+        self.assertEqual(calls, {"lessons": 0, "first_run": 0, "prune": 0})
+        self.assertEqual(mod.load_session(state_dir, "ag-fast-1")["last_step_count"], 10)
+
+        # 2) Follow-up prompt on step 12 injects reminder, then step 18 (same prompt) skips lessons, first_run, and prune!
+        out_new = mod.handle_hook(
+            {"conversationId": "ag-fast-1", "lastUserInput": "Now add benchmarks", "initialNumSteps": 12, "workspacePaths": [str(ws)]},
+            harness="antigravity", event_name="PreInvocation", state_dir=state_dir, skills_dir=SKILLS,
+        )
+        self.assertIn("injectSteps", out_new)
+        calls["lessons"] = calls["first_run"] = calls["prune"] = 0
+        out_same = mod.handle_hook(
+            {"conversationId": "ag-fast-1", "lastUserInput": "Now add benchmarks", "initialNumSteps": 18, "workspacePaths": [str(ws)]},
+            harness="antigravity", event_name="PreInvocation", state_dir=state_dir, skills_dir=SKILLS,
+        )
+        self.assertEqual(out_same, {})
+        self.assertEqual(calls, {"lessons": 0, "first_run": 0, "prune": 0})
+        self.assertEqual(mod.load_session(state_dir, "ag-fast-1")["last_step_count"], 18)
+
+        # 3) Compaction (step count drops 18 -> 4) STILL triggers compaction reminder!
+        out_cmp = mod.handle_hook(
+            {"conversationId": "ag-fast-1", "lastUserInput": "Now add benchmarks", "initialNumSteps": 4, "workspacePaths": [str(ws)]},
+            harness="antigravity", event_name="PreInvocation", state_dir=state_dir, skills_dir=SKILLS,
+        )
+        self.assertIn("compacted/resumed", out_cmp["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # 4) Inactive Antigravity session: step 1 records prompt hash; step 2 (same prompt) skips lessons & first_run!
+        calls["lessons"] = calls["first_run"] = calls["prune"] = 0
+        out_inact_1 = mod.handle_hook(
+            {"conversationId": "ag-inactive-1", "lastUserInput": "Inspect build flags", "initialNumSteps": 1, "workspacePaths": [str(ws)]},
+            harness="antigravity", event_name="PreInvocation", state_dir=state_dir, skills_dir=SKILLS,
+        )
+        self.assertEqual(out_inact_1, {})
+        self.assertEqual(calls["first_run"], 0)
+        calls["lessons"] = calls["first_run"] = calls["prune"] = 0
+        out_inact_2 = mod.handle_hook(
+            {"conversationId": "ag-inactive-1", "lastUserInput": "Inspect build flags", "initialNumSteps": 5, "workspacePaths": [str(ws)]},
+            harness="antigravity", event_name="PreInvocation", state_dir=state_dir, skills_dir=SKILLS,
+        )
+        self.assertEqual(out_inact_2, {})
+        self.assertEqual(calls, {"lessons": 0, "first_run": 0, "prune": 0})
 
     def test_reviews_checkpoint_allocates_disambiguates_and_codex_install_respects_all_pools(self):
         sandbox_astack = self.dir / "astack-home"

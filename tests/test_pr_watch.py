@@ -109,7 +109,7 @@ def mock_http_boundary(handler_fn):
     """Intercept stdlib urllib.request.urlopen at the HTTP boundary (works offline in strict sandboxes)."""
     base_url = "http://127.0.0.1:18080"
 
-    def fake_urlopen(req, timeout=30.0):
+    def fake_urlopen(req, timeout=30.0, context=None):
         parsed = urllib_parse.urlparse(req.full_url)
         path_with_query = parsed.path + (f"?{parsed.query}" if parsed.query else "")
         req_headers = {k.lower(): v for k, v in req.header_items()}
@@ -1925,6 +1925,58 @@ class ExternalGateAndHoldTests(unittest.TestCase):
             bb_target = core.PRTarget(core.ForgeKind.BITBUCKET_CLOUD, "127.0.0.1", "ws/repo", 5, url="https://bitbucket.org/ws/repo/pull-requests/5", api_url=base_url)
             bb_snap, _ = bb_mod.BitbucketAdapter(core.RateLimitGovernor()).fetch_snapshot(bb_target, core.PolicyConfig())
             self.assertEqual(bb_snap.merge_commit_sha, "bbmerge777")
+
+    def test_tls_cert_verification_fails_fast_with_zero_retries_and_exit_2(self):
+        import ssl as _ssl
+
+        attempts = 0
+        sleeps: list[float] = []
+
+        def failing_urlopen(req, timeout=30.0, context=None):
+            nonlocal attempts
+            attempts += 1
+            err = _ssl.SSLCertVerificationError(1, "Basic Constraints of CA cert not marked critical")
+            err.verify_code = 89
+            err.verify_message = "Basic Constraints of CA cert not marked critical"
+            raise urllib_error.URLError(err)
+
+        with tempfile.TemporaryDirectory(prefix="astack-pr-tls-") as td:
+            state_dir = Path(td) / "state"
+            with mock.patch.object(urllib_request, "urlopen", side_effect=failing_urlopen), \
+                    mock.patch.object(core.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+                rc, _out, err_text = run_cli_inproc(
+                    "astack-watch-github",
+                    "https://github.com/acme/repo/pull/42",
+                    "--max-errors", "5",
+                    "--interval", "30",
+                    "--state-dir", str(state_dir),
+                    env_extra={"GITHUB_TOKEN": "ghp_dummy_secret"},
+                )
+            self.assertEqual(rc, core.EXIT_BAD_INPUT)
+            self.assertEqual(attempts, 1, "TLS error MUST fail fast on the very first attempt")
+            self.assertEqual(sleeps, [], "TLS error MUST NOT sleep or retry")
+            self.assertIn("strict_x509", err_text)
+            self.assertIn("ASTACK_TLS_STRICT=0", err_text)
+            self.assertNotIn("ghp_dummy_secret", err_text)
+
+            # Direct client check raises ForgeTLSError (not ForgeTransientError)
+            gov = core.RateLimitGovernor()
+            client = core.GoodCitizenHTTPClient(gov)
+            with mock.patch.object(urllib_request, "urlopen", side_effect=failing_urlopen):
+                with self.assertRaises(core.ForgeTLSError):
+                    client.request("GET", "https://api.github.com/repos/acme/repo/pulls/42")
+
+            # gh CLI TLS stderr is also classified as non-retryable ForgeTLSError
+            gh_adapter = gh_mod.GitHubAdapter(core.RateLimitGovernor(), use_gh_cli=True)
+            fake_proc = subprocess.CompletedProcess(
+                ["gh", "api", "graphql"],
+                1,
+                stdout="",
+                stderr="Post \"https://api.github.com/graphql\": tls: failed to verify certificate: x509: certificate signed by unknown authority",
+            )
+            with mock.patch.object(gh_mod.subprocess, "run", return_value=fake_proc):
+                with self.assertRaises(core.ForgeTLSError):
+                    gh_adapter._run_gh_graphql("query { viewer { login } }", {}, "github.com")
 
 
 if __name__ == "__main__":
